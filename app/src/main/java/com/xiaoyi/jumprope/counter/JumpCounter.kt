@@ -22,6 +22,7 @@ data class PoseLandmarkPoint(
 data class PoseFrameInput(
     val timestampMs: Long,
     val poses: List<List<PoseLandmarkPoint>>,
+    val imageAspectRatio: Float = 1f,
 )
 
 /**
@@ -90,17 +91,20 @@ data class JumpCounterConfig(
     val minPeakAmplitudeRatio: Float = 0.036f,
     val minDropFromPeakRatio: Float = 0.016f,
     val dropPeakFraction: Float = 0.42f,
+    val minJumpDurationMs: Long = 45L,
     val maxJumpDurationMs: Long = 1050L,
     val maxAscentDurationMs: Long = 520L,
     val maxDescentDurationMs: Long = 550L,
-    val minInterJumpIntervalMs: Long = 150L,
+    val minInterJumpIntervalMs: Long = 145L,
     val maxFrameGapMs: Long = 500L,
-    val maxTargetMatchDx: Float = 0.20f,
-    val maxTargetMatchDy: Float = 0.28f,
-    val maxTargetScaleDiffRatio: Float = 0.45f,
+    val maxTargetMatchDx: Float = 0.28f,
+    val maxTargetMatchDy: Float = 0.32f,
+    val maxTargetScaleDiffRatio: Float = 0.55f,
     val targetLockHoldTimeoutMs: Long = 2200L,
     val reacquireStableFrames: Int = 2,
     val maxTransientMissingFrames: Int = 2,
+    val minUprightTorsoRatio: Float = 0.55f,
+    val recoveredUprightTorsoRatio: Float = 0.88f,
 )
 
 /**
@@ -118,11 +122,11 @@ class JumpCounter(
 
     private data class PoseCandidate(
         val originalIndex: Int,
-        val pose: List<PoseLandmarkPoint>,
         val centerX: Float,
         val shoulderUpY: Float,
         val rawScale: Float,
-        val hipsVisible: Boolean,
+        val shoulderWidth: Float,
+        val torsoLength: Float?,
         val anklesVisible: Boolean,
     )
 
@@ -142,6 +146,7 @@ class JumpCounter(
 
     private var lastTimestampMs: Long = -1L
     private var lastLandingTimestampMs: Long = -1L
+    private var lastOutput: JumpCounterFrameOutput? = null
 
     private var smoothedShoulderUpY: Float = 0f
     private var hasSmoothedState: Boolean = false
@@ -154,10 +159,13 @@ class JumpCounter(
     private var lockedCenterX: Float? = null
     private var lockedShoulderUpY: Float? = null
     private var lockedScale: Float? = null
+    private var lockedShoulderWidth: Float? = null
     private var lastTargetMatchTimestampMs: Long = -1L
 
     private var stableFramesAfterGap: Int = 0
     private var consecutiveMissingFrames: Int = 0
+    private var uprightTorsoLength: Float? = null
+    private var isBending = false
 
     // 当前跳跃周期状态
     private var takeoffTimestampMs: Long = 0L
@@ -172,6 +180,7 @@ class JumpCounter(
         recordedEvents.clear()
         lastTimestampMs = -1L
         lastLandingTimestampMs = -1L
+        lastOutput = null
         smoothedShoulderUpY = 0f
         hasSmoothedState = false
         valleyUpY = 0f
@@ -179,6 +188,8 @@ class JumpCounter(
         clearTargetLock()
         stableFramesAfterGap = 0
         consecutiveMissingFrames = 0
+        uprightTorsoLength = null
+        isBending = false
         resetPartialCycle()
     }
 
@@ -186,6 +197,7 @@ class JumpCounter(
         lockedCenterX = null
         lockedShoulderUpY = null
         lockedScale = null
+        lockedShoulderWidth = null
         lastTargetMatchTimestampMs = -1L
     }
 
@@ -197,6 +209,7 @@ class JumpCounter(
         confirmedCount = 0
         hasTrackingGapInSession = false
         recordedEvents.clear()
+        lastOutput = null
         lastLandingTimestampMs = -1L
         consecutiveMissingFrames = 0
         resetPartialCycle()
@@ -227,21 +240,21 @@ class JumpCounter(
         isSessionActive: Boolean = true,
     ): JumpCounterFrameOutput {
         val ts = input.timestampMs
-
-        // 忽略乱序或重复时间戳回调
-        if (lastTimestampMs >= 0L && ts <= lastTimestampMs) {
-            return JumpCounterFrameOutput(
-                timestampMs = ts,
-                confirmedCount = confirmedCount,
-                cycleState = cycleState,
-                qualityStatus = PoseQualityStatus(
-                    type = PoseQualityType.GOOD,
-                    guidanceMessage = "时序重复帧已忽略",
-                    isTrackingGap = false,
-                ),
-                calibratedTorsoLength = calibratedTorsoLength,
-            )
+        if (ts < 0L || ts <= lastTimestampMs) {
+            return lastOutput?.copy(timestampMs = ts, jumpEvent = null, selectedPoseIndex = -1)
+                ?: JumpCounterFrameOutput(
+                    timestampMs = ts,
+                    confirmedCount = confirmedCount,
+                    cycleState = cycleState,
+                    qualityStatus = PoseQualityStatus(PoseQualityType.LOW_CONFIDENCE, "等待有效的相机画面", false),
+                    calibratedTorsoLength = calibratedTorsoLength,
+                )
         }
+        return processNewFrame(input, isSessionActive).also { lastOutput = it }
+    }
+
+    private fun processNewFrame(input: PoseFrameInput, isSessionActive: Boolean): JumpCounterFrameOutput {
+        val ts = input.timestampMs
 
         // 检查长帧间隔缺口
         if (lastTimestampMs >= 0L && (ts - lastTimestampMs) > config.maxFrameGapMs) {
@@ -256,8 +269,9 @@ class JumpCounter(
         lastTimestampMs = ts
 
         // 1. 提取画面中所有至少双肩清晰可见的候选人物
+        val aspectRatio = input.imageAspectRatio.takeIf { it.isFinite() && it > 0f } ?: 1f
         val candidates = input.poses.mapIndexedNotNull { idx, pose ->
-            extractCandidate(idx, pose)
+            extractCandidate(idx, pose, aspectRatio)
         }
 
         if (candidates.isEmpty()) {
@@ -278,24 +292,55 @@ class JumpCounter(
             ?: return handleTargetUnavailable(
                 ts = ts,
                 type = PoseQualityType.TARGET_SWITCH,
-                message = "主角暂时被遮挡或移出原位，等待主角回来（不误计路人）",
+                message = "暂时找不到主角，请回到原来的位置",
                 isSessionActive = isSessionActive,
             )
 
         consecutiveMissingFrames = 0
+        val targetGap = lastTargetMatchTimestampMs >= 0L &&
+            ts - lastTargetMatchTimestampMs > config.maxFrameGapMs
         lastTargetMatchTimestampMs = ts
+        if (targetGap && stableFramesAfterGap > 0) {
+            return handleTrackingGap(ts, PoseQualityType.FRAME_GAP, "姿态识别中断，正在重新识别", isSessionActive)
+        }
 
-        // 平滑更新主角指纹（慢速跟踪，避免路人靠近时把指纹拉偏）
+        // 平滑更新主角指纹（同时记录 rawScale 与 shoulderWidth，兼容轻微侧身与髋部出画）
         val prevX = lockedCenterX
         val prevY = lockedShoulderUpY
         val prevS = lockedScale
+        val prevW = lockedShoulderWidth
         lockedCenterX = if (prevX == null) selected.centerX else (0.85f * prevX + 0.15f * selected.centerX)
         lockedShoulderUpY = if (prevY == null) selected.shoulderUpY else (0.90f * prevY + 0.10f * selected.shoulderUpY)
         lockedScale = if (prevS == null) selected.rawScale else (0.94f * prevS + 0.06f * selected.rawScale)
+        lockedShoulderWidth = if (prevW == null) selected.shoulderWidth else (0.94f * prevW + 0.06f * selected.shoulderWidth)
 
         val shoulderUpY = selected.shoulderUpY
         val rawScale = selected.rawScale
         val bystandersCount = (candidates.size - 1).coerceAtLeast(0)
+        val torsoLength = selected.torsoLength
+        val uprightLength = uprightTorsoLength
+        val wasBending = isBending
+        val uprightRatio = if (wasBending) config.recoveredUprightTorsoRatio else config.minUprightTorsoRatio
+        isBending = torsoLength != null && uprightLength != null && torsoLength < uprightLength * uprightRatio
+        if (isBending || wasBending) {
+            resetMotionTracking()
+        }
+        if (isBending) {
+            return JumpCounterFrameOutput(
+                timestampMs = ts,
+                confirmedCount = confirmedCount,
+                cycleState = cycleState,
+                qualityStatus = PoseQualityStatus(PoseQualityType.BENDING_OR_CROUCHING, "请起身后继续跳", false),
+                calibratedTorsoLength = calibratedTorsoLength,
+                selectedPoseIndex = selected.originalIndex,
+            )
+        }
+        if (torsoLength != null && torsoLength >= config.minValidScale) {
+            if (uprightLength == null || torsoLength >= uprightLength || !isSessionActive) {
+                uprightTorsoLength = uprightLength?.let { 0.96f * it + 0.04f * torsoLength } ?: torsoLength
+            }
+        }
+        val quality = buildNormalQualityStatus(torsoLength != null, selected.anklesVisible, bystandersCount)
 
         // 极轻度平滑（0.84/0.16）：抑制单帧微噪同时保留高速跳绳波峰
         if (!hasSmoothedState) {
@@ -326,7 +371,7 @@ class JumpCounter(
                 timestampMs = ts,
                 confirmedCount = confirmedCount,
                 cycleState = cycleState,
-                qualityStatus = buildNormalQualityStatus(selected.hipsVisible, selected.anklesVisible, bystandersCount),
+                qualityStatus = quality,
                 calibratedTorsoLength = calibratedTorsoLength,
                 currentNormalizedDeltaUp = 0f,
                 selectedPoseIndex = selected.originalIndex,
@@ -344,7 +389,7 @@ class JumpCounter(
                 timestampMs = ts,
                 confirmedCount = confirmedCount,
                 cycleState = cycleState,
-                qualityStatus = buildNormalQualityStatus(selected.hipsVisible, selected.anklesVisible, bystandersCount),
+                qualityStatus = quality,
                 calibratedTorsoLength = calibratedTorsoLength,
                 currentNormalizedDeltaUp = 0f,
                 selectedPoseIndex = selected.originalIndex,
@@ -375,10 +420,12 @@ class JumpCounter(
                 }
             }
 
-            CycleState.ASCENDING -> {
+            CycleState.ASCENDING, CycleState.DESCENDING -> {
                 if (smoothedShoulderUpY > peakUpY) {
+                    if (smoothedShoulderUpY - peakUpY > 0.002f * scale) {
+                        peakTimestampMs = ts
+                    }
                     peakUpY = smoothedShoulderUpY
-                    peakTimestampMs = ts
                 }
 
                 val amplitude = peakUpY - valleyUpY
@@ -388,38 +435,23 @@ class JumpCounter(
                     config.minDropFromPeakRatio * scale,
                     amplitude * config.dropPeakFraction,
                 )
-
-                if (amplitude >= minPeakAmp && dropFromPeak >= confirmDrop) {
+                val phaseTimedOut = peakTimestampMs - takeoffTimestampMs > config.maxAscentDurationMs ||
+                    ts - peakTimestampMs > config.maxDescentDurationMs
+                // 真实跳跃到达最高点后会立刻受重力下落，绝不会在最高点静止悬停 > 220ms；
+                // 若上升后停住不动（例如弯腰后起立站稳），立即重设波谷，既不误计也不阻塞下一跳
+                val stalledAtTop = cycleState == CycleState.ASCENDING &&
+                    (ts - peakTimestampMs) > 220L
+                if (phaseTimedOut || stalledAtTop) {
+                    valleyUpY = smoothedShoulderUpY
+                    valleyTimestampMs = ts
+                    resetPartialCycle()
+                } else if (amplitude >= minPeakAmp && dropFromPeak >= confirmDrop) {
                     emittedEvent = confirmJumpAndResetValley(ts, amplitude, scale, rawScale)
                 } else if (amplitude >= minPeakAmp && dropFromPeak >= config.minDropFromPeakRatio * 0.65f * scale) {
                     cycleState = CycleState.DESCENDING
-                } else if (smoothedShoulderUpY <= valleyUpY) {
-                    valleyUpY = smoothedShoulderUpY
-                    valleyTimestampMs = ts
-                    resetPartialCycle()
-                } else if ((ts - takeoffTimestampMs) > config.maxAscentDurationMs) {
-                    valleyUpY = smoothedShoulderUpY
-                    valleyTimestampMs = ts
-                    resetPartialCycle()
-                }
-            }
-
-            CycleState.DESCENDING -> {
-                if (smoothedShoulderUpY > peakUpY) {
-                    peakUpY = smoothedShoulderUpY
-                    peakTimestampMs = ts
-                }
-
-                val amplitude = peakUpY - valleyUpY
-                val dropFromPeak = peakUpY - smoothedShoulderUpY
-                val confirmDrop = max(
-                    config.minDropFromPeakRatio * scale,
-                    amplitude * config.dropPeakFraction,
-                )
-
-                if (dropFromPeak >= confirmDrop) {
-                    emittedEvent = confirmJumpAndResetValley(ts, amplitude, scale, rawScale)
-                } else if ((ts - peakTimestampMs) > config.maxDescentDurationMs) {
+                } else if (cycleState == CycleState.ASCENDING &&
+                    (smoothedShoulderUpY <= valleyUpY || ts - takeoffTimestampMs > config.maxAscentDurationMs)
+                ) {
                     valleyUpY = smoothedShoulderUpY
                     valleyTimestampMs = ts
                     resetPartialCycle()
@@ -431,7 +463,7 @@ class JumpCounter(
             timestampMs = ts,
             confirmedCount = confirmedCount,
             cycleState = cycleState,
-            qualityStatus = buildNormalQualityStatus(selected.hipsVisible, selected.anklesVisible, bystandersCount),
+            qualityStatus = quality,
             jumpEvent = emittedEvent,
             calibratedTorsoLength = calibratedTorsoLength,
             currentNormalizedDeltaUp = (smoothedShoulderUpY - valleyUpY) / scale,
@@ -453,12 +485,18 @@ class JumpCounter(
         val lockY = lockedShoulderUpY
         val lockScale = lockedScale
 
-        // 若主角已丢失超过 targetLockHoldTimeoutMs（默认 2.2 秒），允许重新锁定画面中央人物
-        val lockExpired = lastTargetMatchTimestampMs > 0L &&
+        // 待机时可选择新主角。训练中保留原目标，避免失去主角后开始累计路人的动作。
+        val lockExpired = lastTargetMatchTimestampMs >= 0L &&
             (ts - lastTargetMatchTimestampMs) > config.targetLockHoldTimeoutMs
 
         if (lockX == null || lockY == null || lockScale == null || (!isSessionActive && lockExpired)) {
-            if (lockExpired) clearTargetLock()
+            if (lockExpired) {
+                clearTargetLock()
+                resetMotionTracking()
+                calibratedTorsoLength = 0f
+                uprightTorsoLength = null
+                isBending = false
+            }
             return candidates.minByOrNull { cand ->
                 val centerPenalty = abs(cand.centerX - 0.5f)
                 // 画面居中权重最高，同时略微偏好非极小远景路人
@@ -466,10 +504,17 @@ class JumpCounter(
             }
         }
 
-        val matched = candidates.mapNotNull { cand ->
+        val lockW = lockedShoulderWidth
+        return candidates.mapNotNull { cand ->
             val dx = abs(cand.centerX - lockX)
             val dy = abs(cand.shoulderUpY - lockY)
-            val dScale = abs(cand.rawScale - lockScale) / lockScale.coerceAtLeast(1e-4f)
+            val dRawScale = abs(cand.rawScale - lockScale) / lockScale.coerceAtLeast(1e-4f)
+            val dShoulderWidth = if (lockW != null && lockW > 1e-4f) {
+                abs(cand.shoulderWidth - lockW) / lockW
+            } else {
+                dRawScale
+            }
+            val dScale = min(dRawScale, dShoulderWidth)
             if (dx <= config.maxTargetMatchDx &&
                 dy <= config.maxTargetMatchDy &&
                 dScale <= config.maxTargetScaleDiffRatio
@@ -480,18 +525,9 @@ class JumpCounter(
                 null
             }
         }.minByOrNull { it.second }?.first
-
-        if (matched != null) return matched
-
-        // 正式训练中如果主角完全消失超过 2.2 秒（比如孩子真的换到了画面另一侧重新跳），再重新锁定居中人物
-        if (lockExpired) {
-            clearTargetLock()
-            return candidates.minByOrNull { abs(it.centerX - 0.5f) }
-        }
-        return null
     }
 
-    private fun extractCandidate(index: Int, pose: List<PoseLandmarkPoint>): PoseCandidate? {
+    private fun extractCandidate(index: Int, pose: List<PoseLandmarkPoint>, aspectRatio: Float): PoseCandidate? {
         if (!hasValidUpperBody(pose)) return null
         val lShoulder = pose[IDX_LEFT_SHOULDER]
         val rShoulder = pose[IDX_RIGHT_SHOULDER]
@@ -500,40 +536,34 @@ class JumpCounter(
         val lAnkle = pose.getOrNull(IDX_LEFT_ANKLE)
         val rAnkle = pose.getOrNull(IDX_RIGHT_ANKLE)
 
-        val hipsVisible = lHip != null && rHip != null &&
-            lHip.visibility >= config.minHipVisibility &&
-            rHip.visibility >= config.minHipVisibility &&
-            lHip.y in 0.02f..0.98f && rHip.y in 0.02f..0.98f
-
-        val anklesVisible = lAnkle != null && rAnkle != null &&
-            lAnkle.visibility >= config.minAnkleVisibility &&
-            rAnkle.visibility >= config.minAnkleVisibility &&
-            lAnkle.y in 0.05f..0.99f && rAnkle.y in 0.05f..0.99f
-
         val centerX = 0.5f * (lShoulder.x + rShoulder.x)
         val shoulderUpY = 1.0f - 0.5f * (lShoulder.y + rShoulder.y)
-        val shoulderWidth = abs(lShoulder.x - rShoulder.x)
-
-        val rawScale = if (hipsVisible) {
+        // 肩宽 x 和身体高度 y 归一化于不同的图像边长，换算到同一高度单位。
+        val shoulderWidth = abs(lShoulder.x - rShoulder.x) * aspectRatio
+        val torsoLength = if (lHip.isVisible(config.minHipVisibility) && rHip.isVisible(config.minHipVisibility)) {
             val hipUpY = 1.0f - 0.5f * (lHip!!.y + rHip!!.y)
-            val torsoLen = shoulderUpY - hipUpY
-            if (torsoLen >= config.minValidScale) torsoLen else shoulderWidth * config.shoulderWidthToTorsoRatio
+            shoulderUpY - hipUpY
         } else {
-            shoulderWidth * config.shoulderWidthToTorsoRatio
+            null
         }
+        val rawScale = torsoLength?.takeIf { it >= config.minValidScale }
+            ?: shoulderWidth * config.shoulderWidthToTorsoRatio
 
         if (rawScale < config.minValidScale) return null
 
         return PoseCandidate(
             originalIndex = index,
-            pose = pose,
             centerX = centerX,
             shoulderUpY = shoulderUpY,
             rawScale = rawScale,
-            hipsVisible = hipsVisible,
-            anklesVisible = anklesVisible,
+            shoulderWidth = shoulderWidth.coerceAtLeast(config.minValidScale),
+            torsoLength = torsoLength,
+            anklesVisible = lAnkle.isVisible(config.minAnkleVisibility) && rAnkle.isVisible(config.minAnkleVisibility),
         )
     }
+
+    private fun PoseLandmarkPoint?.isVisible(minConfidence: Float): Boolean = this != null &&
+        visibility >= minConfidence && presence >= minConfidence && x in 0f..1f && y in 0f..1f
 
     private fun handleTargetUnavailable(
         ts: Long,
@@ -542,7 +572,9 @@ class JumpCounter(
         isSessionActive: Boolean,
     ): JumpCounterFrameOutput {
         consecutiveMissingFrames++
-        if (consecutiveMissingFrames <= config.maxTransientMissingFrames && calibratedTorsoLength > 0f) {
+        val withinTransientGap = lastTargetMatchTimestampMs >= 0L &&
+            ts - lastTargetMatchTimestampMs <= config.maxFrameGapMs
+        if (consecutiveMissingFrames <= config.maxTransientMissingFrames && withinTransientGap && calibratedTorsoLength > 0f) {
             return JumpCounterFrameOutput(
                 timestampMs = ts,
                 confirmedCount = confirmedCount,
@@ -573,7 +605,7 @@ class JumpCounter(
         val totalDurationMs = ts - takeoffTimestampMs
         val intervalOk = lastLandingTimestampMs < 0L ||
             (ts - lastLandingTimestampMs) >= config.minInterJumpIntervalMs
-        val durationOk = totalDurationMs <= config.maxJumpDurationMs
+        val durationOk = totalDurationMs in config.minJumpDurationMs..config.maxJumpDurationMs
 
         var event: JumpEvent? = null
         if (intervalOk && durationOk) {
@@ -603,9 +635,7 @@ class JumpCounter(
         message: String,
         isSessionActive: Boolean,
     ): JumpCounterFrameOutput {
-        resetPartialCycle()
-        stableFramesAfterGap = 0
-        hasSmoothedState = false
+        resetMotionTracking()
         if (isSessionActive) {
             hasTrackingGapInSession = true
         }
@@ -621,6 +651,13 @@ class JumpCounter(
             calibratedTorsoLength = calibratedTorsoLength,
             selectedPoseIndex = -1,
         )
+    }
+
+    private fun resetMotionTracking() {
+        resetPartialCycle()
+        cycleState = CycleState.CALIBRATING
+        stableFramesAfterGap = 0
+        hasSmoothedState = false
     }
 
     private fun hasValidUpperBody(pose: List<PoseLandmarkPoint>): Boolean {
@@ -677,6 +714,6 @@ class JumpCounter(
         const val IDX_LEFT_ANKLE = 27
         const val IDX_RIGHT_ANKLE = 28
 
-        const val ALGORITHM_VERSION = "jumpcounter-v1.3-target-lock"
+        const val ALGORITHM_VERSION = "jumpcounter-v1.4"
     }
 }

@@ -4,6 +4,8 @@
 - 版本：研究与实施建议 v1.0
 - 状态：P0 + P1 开发与构建进行中（Antigravity 首版交付，后续由 Codex 接手 P2 收尾）
 
+以上为立项时状态。当前功能、构建和验收记录见 [README](README.md) 与 [交接说明](HANDOFF.md)。
+
 ## 1. 建议直接采用的路线
 先做 Android 原生，在现有 S25U 上收敛：Google 官方 MediaPipe 相机示例 + 轻量人体姿态模型 + 专门的跳跃事件计数逻辑 + 本地数据库。Antigravity 完成第一版，Codex 接手修正计数、时钟边界、性能和保存问题。
 

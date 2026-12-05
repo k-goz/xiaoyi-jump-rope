@@ -3,10 +3,19 @@ package com.xiaoyi.jumprope.data
 import org.json.JSONArray
 import org.json.JSONObject
 import java.time.Instant
+import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
 object BackupExporter {
+
+    private const val APP_ID = "com.xiaoyi.jumprope"
+    private const val SCHEMA_VERSION = 1
+
+    data class ParsedBackup(
+        val sessions: List<TrainingSessionEntity>,
+        val invalidRecordCount: Int,
+    )
 
     private val csvTimeFormatter: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
 
@@ -47,8 +56,8 @@ object BackupExporter {
 
     fun toJsonBackup(sessions: List<TrainingSessionEntity>): String {
         val root = JSONObject()
-        root.put("schemaVersion", 1)
-        root.put("appId", "com.xiaoyi.jumprope")
+        root.put("schemaVersion", SCHEMA_VERSION)
+        root.put("appId", APP_ID)
         root.put("exportedAtEpochMs", System.currentTimeMillis())
         val array = JSONArray()
         for (s in sessions) {
@@ -69,7 +78,6 @@ object BackupExporter {
                 put("hasTrackingGap", s.hasTrackingGap)
                 put("algorithmVersion", s.algorithmVersion)
                 put("modelVersion", s.modelVersion)
-                if (s.localVideoPath != null) put("localVideoPath", s.localVideoPath)
                 put("jumpEventsJson", s.jumpEventsJson)
             }
             array.put(obj)
@@ -78,71 +86,75 @@ object BackupExporter {
         return root.toString(2)
     }
 
-    fun parseJsonBackup(jsonText: String): List<TrainingSessionEntity> {
-        val root = JSONObject(jsonText)
+    fun parseJsonBackup(jsonText: String): List<TrainingSessionEntity> =
+        readJsonBackup(jsonText).sessions
+
+    fun readJsonBackup(jsonText: String): ParsedBackup {
+        val root = JSONObject(jsonText.removePrefix("\uFEFF"))
+        require(root.optString("appId") == APP_ID) { "此文件不是小依跳绳的备份" }
+        require(root.optInt("schemaVersion") == SCHEMA_VERSION) { "不支持此备份版本" }
         val array = root.getJSONArray("sessions")
         val list = mutableListOf<TrainingSessionEntity>()
         for (i in 0 until array.length()) {
             val obj = array.optJSONObject(i) ?: continue
-            val parsed = runCatching {
-                val id = obj.optString("id").trim()
-                if (id.isEmpty()) return@runCatching null
-                val corrected = if (obj.has("correctedCount") && !obj.isNull("correctedCount")) {
-                    obj.getInt("correctedCount").coerceAtLeast(0)
-                } else {
-                    null
-                }
-                val targetDurationSec = if (obj.has("targetDurationSec") && !obj.isNull("targetDurationSec")) {
-                    obj.getInt("targetDurationSec").coerceIn(5, 7200)
-                } else {
-                    null
-                }
-                val targetCount = if (obj.has("targetCount") && !obj.isNull("targetCount")) {
-                    obj.getInt("targetCount").coerceIn(1, 20000)
-                } else {
-                    null
-                }
-                val localVideoPath = if (obj.has("localVideoPath") && !obj.isNull("localVideoPath")) {
-                    obj.getString("localVideoPath")
-                } else {
-                    null
-                }
-                val normalizedMode = TrainingMode.fromCode(obj.getString("mode")).code
-                val normalizedStatus = SessionCompletionStatus.fromCode(obj.getString("completionStatus")).code
-                TrainingSessionEntity(
-                    id = id,
-                    startTimeEpochMs = obj.getLong("startTimeEpochMs"),
-                    endTimeEpochMs = obj.getLong("endTimeEpochMs"),
-                    localDate = obj.getString("localDate"),
-                    timeZoneId = obj.optString("timeZoneId", "Asia/Shanghai"),
-                    mode = normalizedMode,
-                    targetDurationSec = targetDurationSec,
-                    targetCount = targetCount,
-                    algorithmRawCount = obj.getInt("algorithmRawCount").coerceAtLeast(0),
-                    correctedCount = corrected,
-                    isManuallyCorrected = obj.optBoolean("isManuallyCorrected", corrected != null) && corrected != null,
-                    totalDurationMs = obj.getLong("totalDurationMs").coerceAtLeast(0L),
-                    completionStatus = normalizedStatus,
-                    hasTrackingGap = obj.optBoolean("hasTrackingGap", false),
-                    algorithmVersion = obj.optString("algorithmVersion", "jumpcounter-v1.0-lite"),
-                    modelVersion = obj.optString("modelVersion", "pose_landmarker_lite_fp16_v1"),
-                    localVideoPath = localVideoPath,
-                    jumpEventsJson = obj.optString("jumpEventsJson", "[]"),
-                )
-            }.getOrNull()
-            if (parsed != null) {
-                list.add(parsed)
-            }
+            runCatching { readSession(obj) }.getOrNull()?.let(list::add)
         }
-        return list
+        return ParsedBackup(list, array.length() - list.size)
+    }
+
+    private fun readSession(obj: JSONObject): TrainingSessionEntity {
+        val id = obj.getString("id").trim()
+        require(id.isNotBlank() && id.length <= 128)
+        val mode = TrainingMode.entries.first { it.code == obj.getString("mode") }
+        val status = SessionCompletionStatus.entries.first { it.code == obj.getString("completionStatus") }
+        val targetDurationSec = if (obj.isNull("targetDurationSec")) null else obj.getInt("targetDurationSec")
+        val targetCount = if (obj.isNull("targetCount")) null else obj.getInt("targetCount")
+        require(when (mode) {
+            TrainingMode.TIMED -> targetDurationSec != null && targetDurationSec in 5..7200 && targetCount == null
+            TrainingMode.TARGET_COUNT -> targetCount != null && targetCount in 1..20000 && targetDurationSec == null
+        })
+        val rawCount = obj.getInt("algorithmRawCount").also { require(it in 0..100_000) }
+        val corrected = if (obj.isNull("correctedCount")) null else obj.getInt("correctedCount")
+        require(corrected == null || corrected in 0..50_000)
+        val totalDurationMs = obj.getLong("totalDurationMs").also { require(it >= 0L) }
+        val localDate = LocalDate.parse(obj.getString("localDate"))
+        val timeZone = ZoneId.of(obj.optString("timeZoneId", "Asia/Shanghai"))
+        val events = obj.optString("jumpEventsJson", "[]")
+        JSONArray(events)
+        return TrainingSessionEntity(
+            id = id,
+            startTimeEpochMs = obj.getLong("startTimeEpochMs"),
+            endTimeEpochMs = obj.getLong("endTimeEpochMs"),
+            localDate = localDate.toString(),
+            timeZoneId = timeZone.id,
+            mode = mode.code,
+            targetDurationSec = targetDurationSec,
+            targetCount = targetCount,
+            algorithmRawCount = rawCount,
+            correctedCount = corrected,
+            isManuallyCorrected = corrected != null || obj.optBoolean("isManuallyCorrected", false),
+            totalDurationMs = totalDurationMs,
+            completionStatus = if (status == SessionCompletionStatus.IN_PROGRESS) {
+                SessionCompletionStatus.INTERRUPTED.code
+            } else {
+                status.code
+            },
+            hasTrackingGap = obj.optBoolean("hasTrackingGap", false),
+            algorithmVersion = obj.optString("algorithmVersion", "jumpcounter-v1.0-lite"),
+            modelVersion = obj.optString("modelVersion", "pose_landmarker_lite_fp16_v1"),
+            jumpEventsJson = events,
+        )
     }
 
     private fun escapeCsv(value: String): String {
-        val needsQuotes = value.contains(',') || value.contains('"') || value.contains('\n')
+        val startsFormula = value.firstOrNull() in listOf('\t', '\r', '\n') ||
+            value.trimStart().firstOrNull() in listOf('=', '+', '-', '@', '＝', '＋', '－', '＠')
+        val safe = if (startsFormula) "'$value" else value
+        val needsQuotes = safe.any { it == ',' || it == '"' || it == '\n' || it == '\r' }
         return if (needsQuotes) {
-            "\"${value.replace("\"", "\"\"")}\""
+            "\"${safe.replace("\"", "\"\"")}\""
         } else {
-            value
+            safe
         }
     }
 }

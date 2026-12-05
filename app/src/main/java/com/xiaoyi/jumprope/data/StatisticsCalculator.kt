@@ -6,7 +6,7 @@ import java.time.format.DateTimeFormatter
 data class DailyJumpSummary(
     val date: String,
     val shortLabel: String,
-    val totalJumps: Int,
+    val totalJumps: Long,
     val sessionCount: Int,
 )
 
@@ -21,11 +21,11 @@ data class PersonalBestRecord(
 
 data class TrainingStatisticsSummary(
     val todayDate: String,
-    val todayTotalJumps: Int,
+    val todayTotalJumps: Long,
     val todaySessionCount: Int,
-    val weekTotalJumps: Int,
+    val weekTotalJumps: Long,
     val weekSessionCount: Int,
-    val monthTotalJumps: Int,
+    val monthTotalJumps: Long,
     val monthSessionCount: Int,
     val last7DaysTrend: List<DailyJumpSummary>,
     val last30DaysTrend: List<DailyJumpSummary>,
@@ -47,20 +47,8 @@ object StatisticsCalculator {
         val byDate = finishedSessions.groupBy { it.localDate }
 
         val todaySessions = byDate[todayStr].orEmpty()
-        val todayTotalJumps = todaySessions.sumOf { it.finalCount }
+        val todayTotalJumps = todaySessions.sumOf { it.finalCount.toLong() }
         val todaySessionCount = todaySessions.size
-
-        val last7Days = (6 downTo 0).map { offset ->
-            val d = today.minusDays(offset.toLong())
-            val dStr = d.format(isoFormatter)
-            val list = byDate[dStr].orEmpty()
-            DailyJumpSummary(
-                date = dStr,
-                shortLabel = d.format(shortFormatter),
-                totalJumps = list.sumOf { it.finalCount },
-                sessionCount = list.size,
-            )
-        }
 
         val last30Days = (29 downTo 0).map { offset ->
             val d = today.minusDays(offset.toLong())
@@ -69,10 +57,11 @@ object StatisticsCalculator {
             DailyJumpSummary(
                 date = dStr,
                 shortLabel = d.format(shortFormatter),
-                totalJumps = list.sumOf { it.finalCount },
+                totalJumps = list.sumOf { it.finalCount.toLong() },
                 sessionCount = list.size,
             )
         }
+        val last7Days = last30Days.takeLast(7)
 
         val weekTotalJumps = last7Days.sumOf { it.totalJumps }
         val weekSessionCount = last7Days.sumOf { it.sessionCount }

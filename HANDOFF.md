@@ -1,52 +1,28 @@
-# HANDOFF｜小依跳绳 (Antigravity → Codex 交接说明)
+# 小依跳绳维护交接
 
-- **当前版本**：`1.0.0` (`versionCode = 1`)
-- **工程路径**：`/Users/king/AI/jump-number`
-- **固定 Application ID**：`com.xiaoyi.jumprope`
-- **固定签名材料**：`keystore/xiaoyi-release.jks`（`debug` 与 `release` 均已绑定 `familySigning`，Alias: `xiaoyi_key`，默认口令 `xiaoyi2026`，支持跨工具无缝 `adb install -r` 覆盖升级不丢数据库）
-- **内置模型**：`app/src/main/assets/pose_landmarker_lite.task` (MediaPipe Pose Landmarker Lite FP16, SHA256: `59929e1d1ee95287735ddd833b19cf4ac46d29bc7afddbbf6753c459690d574a`)
+Antigravity 首版提交为 `02c1a75`。当前代码版本为 `1.1.0`（`versionCode=2`），应用 ID 和 Room 数据库结构沿用首版。开发、构建及真机验收方式见 [README](README.md)。
 
----
+## 维护要点
 
-## 1. 构建与验证命令
-```bash
-export JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home"
-export ANDROID_HOME="/Users/king/Library/Android/sdk"
-export PATH="/Users/king/.local/bin:$ANDROID_HOME/platform-tools:$JAVA_HOME/bin:$PATH"
+| 模块 | 行为 |
+| --- | --- |
+| CameraX | 预览和分析用同一取景区域，分析应用实际镜头方向、裁剪与旋转。相机、推理和可识别的站位全部就绪后方可开练。开启录像时尝试绑定第三路流，设备不支持时继续提供计数并显示提示。 |
+| 计数 | 全身和上半身共用局部波谷、峰值、回落检测。训练中短时或长时丢失主角会丢弃未完成动作，保留主角位置约束。两人贴近或重合时仍可能混淆。 |
+| 时间 | 实时分析收到 CameraX 帧时使用单调时间登记。计时到点仅接收动作采集时间在截止点以内的已登记画面。计数模式到目标后立即结算。逐跳时刻来自姿态变化估计。 |
+| 保存 | Room 写入按顺序提交。切后台时保存已确认次数，进程异常退出后将上次成功存盘的检查点恢复为中断。库模型保持版本 1。 |
+| 备份 | 保留版本 1 JSON 读取，坏记录单独计数。导入忽略来源设备的录像路径，录像操作限定在应用私有录像目录。 |
+| 回放 | 最多 3 分钟，约每 33 毫秒取近邻视频帧并缩放分析，约每 66 毫秒保留骨架快照。低帧率和可变帧率视频可能重复取到同一原始帧。 |
 
-cd /Users/king/AI/jump-number
-./gradlew testDebugUnitTest assembleDebug assembleRelease
-```
+内置模型 `pose_landmarker_lite.task` 的 SHA-256 为 `59929e1d1ee95287735ddd833b19cf4ac46d29bc7afddbbf6753c459690d574a`。维护签名信息见 README。发布前核对实际签名、联网权限与真机安装，设备实测结果以验收记录为准。
 
----
+## 2026-12-02 验证结果
 
-## 2. 核心模块与计数/时钟口径
-1. **`counter/JumpCounter.kt`（纯 Kotlin 状态机，实时与回放共用）**
-   - **坐标系**：仅使用 MediaPipe 归一化图像坐标 (`result.landmarks()`)，向上高度定义为 `upY = 1f - y`。不使用 `worldLandmarks`。
-   - **固定权重与尺度校准**：使用双肩 (11,12) 与双髋 (23,24) 固定 `0.5/0.5` 权重计算躯干中心高度 `bodyUpY`，避免因脚踝单帧丢失导致均值跳变；站立稳定时缓慢更新躯干垂直尺度 `calibratedTorsoLength = shoulderUpY - hipUpY`。
-   - **防弯腰捡绳误计**：当 `rawTorsoLength < calibratedTorsoLength * minUprightTorsoRatio (0.76f)` 或 `deltaUp < -0.075f * calibratedTorsoLength` 时判定为弯腰/下蹲，重置未完成周期且**冻结站立基线更新**，防止直立起身回正时产生假峰值。
-   - **周期状态机**：`CALIBRATING -> GROUNDED -> ASCENDING -> DESCENDING -> GROUNDED`。要求双肩与双髋同步上升超过 `riseStartRatio (0.052)` 进入 `ASCENDING`，峰值超过 `minPeakRatio (0.080)` 且回落超过 `hysteresisDropRatio (0.032)` 进入 `DESCENDING`，回落至 `max(0.032 * torso, 0.36 * peak)` 且周期时长在 `130..950ms`、距上次落地 `>= 165ms`、脚踝可见时满足 `minAnkleRiseRatio (0.025)` 即确认落地 `+1`。
-   - **识别缺口 (`hasTrackingGapInSession`)**：`PoseLandmarker` 配置 `numPoses = 2`。当无人、核心点低置信度、多人同时入镜、水平位置突变 (`> 0.25`) 或帧间隔 `> 500ms` 时，冻结计数、丢弃半次动作、标记识别缺口，恢复后需连续 `3` 帧稳定站立才重新允许起跳。
+- 26 项单元测试全部通过，Android Lint 为 0 错误。调试包和发布包均完成构建，签名证书与旧包一致。APK 通过 16 KB 对齐校验，合并权限中没有联网或麦克风权限。
+- Android 16 模拟器飞行模式覆盖安装后，旧训练记录仍可查。已实测双肩就绪门槛、取消倒数、5 秒计时结算、退后台保存中断、本地录像、回放取消、删除录像保留成绩，以及 JSON 导出和重复恢复。
+- 模拟器使用公开姿态测试图和测试短片。
 
-2. **`session/SessionController.kt`（会话时钟与边界控制）**
-   - **统一单调时基**：实时相机帧采集时刻与会话计时器统一采用 `SystemClock.elapsedRealtime()`。
-   - **倒数与开始**：倒数 3 秒结束时刻定为 `t0ElapsedMs`。
-   - **计时跳边界**：截止时刻 `deadlineElapsedMs = t0 + durationMs`。到点立即播放完成提示音，进入 `DRAINING_IN_FLIGHT`（最长 `150ms`）仅接纳 `captureTimestampMs <= deadlineElapsedMs` 的在途帧，拒绝截止后采集的帧，并通过 `isSettled` 锁确保只结算保存一次。
-   - **计数跳边界**：在第 N 次确认落地 (`confirmedCount >= targetCount`) 时立即加锁结算，`totalDurationMs = event.landingTimestampMs - t0ElapsedMs`（包含中途休息和绊绳），后续在途回调绝不累加到 N+1 或重复保存。
-   - **生命周期中断**：`ON_STOP`（切后台/锁屏/来电）或相机权限撤回时立即按 `INTERRUPTED` 保存已确认次数。
+## Galaxy S25 Ultra 实机验证
 
-3. **`data/`（Room 持久化与统计口径）**
-   - 数据库：`xiaoyi_jumprope.db` (`version = 1`，已导出 schema 至 `app/schemas/`，禁 `fallbackToDestructiveMigration`)。
-   - 空库不预置任何演示数据；启动时自动将异常退出的 `IN_PROGRESS` 检查点恢复为 `INTERRUPTED`。
-   - 主统计使用 `finalCount = correctedCount ?: algorithmRawCount`；个人最好成绩 (PB) 严格限制为同模式、同目标、`COMPLETED`、`!hasTrackingGap`、`!isManuallyCorrected`。
-
----
-
-## 3. 已验证场景与待 Codex 收尾事项 (P2)
-- **已验证**：
-  - 本地 Gradle 编译、Room KSP 代码生成、APK 打包及固定签名验证通过。
-  - Manifest 合并检查通过（已确认最终 APK 无 `INTERNET` 权限）。
-  - `JumpCounterAndSessionTest` 单元测试通过：覆盖 100 次连续儿童小幅跳、绊绳停顿+弯腰捡绳负样本+恢复续跳、半跳出画/遮挡丢弃半周期并标缺口、计时截止在途帧结算与幂等单次保存、PB 统计隔离口径。
-- **尚未验证 / 待 Codex 接手 (P2)**：
-  1. **真机与女儿真实样本校准**：当前 S25U 尚未通过 USB 连接本机，且 `/Users/king/AI/jump-number/samples/` 暂无女儿真实跳绳视频样本。待家长放入真实失败/边缘片段后，使用 App 内「回放复核」页或本地测试核对逐跳事件位置，微调 `JumpCounterConfig` 阈值（如 `minPeakRatio`、`hysteresisDropRatio`、`minUprightTorsoRatio`）。
-  2. **S25U 持续 10 分钟真机性能与发热检查**：在 S25U 上观察「设置」底部显示的实时推理 FPS、帧间隔和延迟，评估 CPU vs GPU delegate 在 10 分钟连续使用下的稳定性。
+- 通过 USB 将 `1.0.0` 覆盖升级到同签名的发布版 `1.1.0`。逐条核对原有 26 条训练的全部可导出字段，包含原始次数、手动修正、完成状态及逐跳事件。「回放复核」页仍列出 3 段本地录像。
+- 使用前置摄像头实跳 20 下，训练保存了 9 次和 9 条逐跳事件，带有识别缺口，完成状态为提前结束。该场净少计 11 下。缺少逐跳人工标注，暂无法定位哪些动作漏计或重复计入。
+- USB 充电时保持前置摄像头和训练页运行 10 分钟，包含上述实跳。每分钟取样，电池温度从 30.1°C 升到 35.9°C，系统外壳温度读数最高 38.0°C，Android 热状态均为 0。未测量拔掉 USB、持续实跳或开启录像时的温度与帧率。

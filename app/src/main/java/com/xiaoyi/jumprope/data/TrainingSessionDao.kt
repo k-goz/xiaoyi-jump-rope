@@ -43,6 +43,9 @@ interface TrainingSessionDao {
     )
     suspend fun recoverDanglingInProgressSessions(): Int
 
+    @Query("UPDATE training_sessions SET localVideoPath = NULL WHERE localVideoPath = :path")
+    suspend fun clearLocalVideoPath(path: String): Int
+
     @Query("DELETE FROM training_sessions WHERE id = :id")
     suspend fun deleteSessionById(id: String)
 }

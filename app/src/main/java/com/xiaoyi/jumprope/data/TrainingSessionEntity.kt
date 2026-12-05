@@ -56,7 +56,14 @@ data class TrainingSessionEntity(
         get() = completionStatus == SessionCompletionStatus.COMPLETED.code &&
             !hasTrackingGap &&
             !isManuallyCorrected &&
-            correctedCount == null
+            correctedCount == null &&
+            when (mode) {
+                TrainingMode.TIMED.code -> targetDurationSec != null && targetDurationSec > 0 &&
+                    totalDurationMs == targetDurationSec * 1000L && algorithmRawCount > 0
+                TrainingMode.TARGET_COUNT.code -> targetCount != null && targetCount > 0 &&
+                    algorithmRawCount == targetCount && totalDurationMs > 0L
+                else -> false
+            }
 
     /** 目标规格描述，如 "计时 60秒" 或 "定数 500次" */
     val targetLabel: String

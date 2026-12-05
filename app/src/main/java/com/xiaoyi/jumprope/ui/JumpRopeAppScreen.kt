@@ -1,23 +1,9 @@
 package com.xiaoyi.jumprope.ui
 
-import android.annotation.SuppressLint
-import android.net.Uri
+import android.media.MediaPlayer
 import android.widget.Toast
 import android.widget.VideoView
-import androidx.camera.core.AspectRatio
-import androidx.camera.core.CameraSelector
-import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
-import androidx.camera.core.Preview
-import androidx.camera.lifecycle.ProcessCameraProvider
-import androidx.camera.video.FileOutputOptions
-import androidx.camera.video.Quality
-import androidx.camera.video.QualitySelector
-import androidx.camera.video.Recorder
-import androidx.camera.video.Recording
-import androidx.camera.video.VideoCapture
-import androidx.camera.video.VideoRecordEvent
-import androidx.camera.view.PreviewView
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -62,6 +48,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -81,6 +68,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -88,8 +77,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.core.content.ContextCompat
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.google.mediapipe.tasks.vision.poselandmarker.PoseLandmarker
 import com.xiaoyi.jumprope.counter.PoseQualityType
 import com.xiaoyi.jumprope.data.DailyJumpSummary
@@ -105,7 +92,6 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ExecutorService
-import kotlin.math.abs
 import kotlin.math.min
 
 private val XiaoyiColorScheme = lightColorScheme(
@@ -135,6 +121,7 @@ fun JumpRopeAppScreen(
     analyzerExecutor: ExecutorService,
     onSelectTab: (AppTab) -> Unit,
     onRequestCameraPermission: () -> Unit,
+    onOpenCameraSettings: () -> Unit,
     onFlipCamera: () -> Unit,
     onToggleMute: () -> Unit,
     onToggleRecordVideo: (Boolean) -> Unit,
@@ -142,11 +129,14 @@ fun JumpRopeAppScreen(
     onToggleGpuDelegate: (Boolean) -> Unit,
     onConfigureTraining: (TrainingMode, Int, Int) -> Unit,
     onConfigureMetronome: (Boolean, Int) -> Unit,
-    onStartTraining: (File?) -> Unit,
+    onStartTraining: (File?) -> Boolean,
     onStopTrainingEarly: () -> Unit,
     onCreateRecordingFile: () -> File,
-    onCameraFrame: (ImageProxy) -> Unit,
+    onCameraFrame: (ImageProxy, Boolean) -> Unit,
     onCameraError: (String?) -> Unit,
+    onCameraReadyChanged: (Boolean) -> Unit,
+    onRetryCamera: () -> Unit,
+    onRecordingFinalized: (File, Boolean, Boolean) -> Unit,
     onApplyManualCorrection: (String, Int?) -> Unit,
     onDeleteSession: (TrainingSessionEntity) -> Unit,
     onExportCsvClick: () -> Unit,
@@ -154,7 +144,9 @@ fun JumpRopeAppScreen(
     onImportJsonClick: () -> Unit,
     onToggleStatsTrendRange: (Boolean) -> Unit,
     onPickReplayVideoClick: () -> Unit,
-    onAnalyzeReplayUri: (Uri) -> Unit,
+    onAnalyzeLocalRecording: (File) -> Unit,
+    onAnalyzeSessionVideo: (TrainingSessionEntity) -> Unit,
+    onCancelReplayAnalysis: () -> Unit,
     onDeleteLocalRecording: (File) -> Unit,
     onUpdateManualTruthInput: (String) -> Unit,
     onSyncReplayTimeMs: (Long) -> Unit,
@@ -162,6 +154,7 @@ fun JumpRopeAppScreen(
 ) {
     val context = LocalContext.current
     var showSettingsSheet by rememberSaveable { mutableStateOf(false) }
+    var leaveTrainingFor by remember { mutableStateOf<AppTab?>(null) }
 
     LaunchedEffect(uiState.toastMessage) {
         uiState.toastMessage?.let { msg ->
@@ -202,7 +195,16 @@ fun JumpRopeAppScreen(
                 AppTab.entries.forEach { tab ->
                     NavigationBarItem(
                         selected = uiState.selectedTab == tab,
-                        onClick = { onSelectTab(tab) },
+                        onClick = {
+                            val phase = uiState.sessionSnapshot.phase
+                            if (uiState.selectedTab == AppTab.TRAIN && tab != AppTab.TRAIN &&
+                                (phase == SessionPhase.COUNTDOWN || phase == SessionPhase.ACTIVE)
+                            ) {
+                                leaveTrainingFor = tab
+                            } else {
+                                onSelectTab(tab)
+                            }
+                        },
                         icon = {
                             val emoji = when (tab) {
                                 AppTab.TRAIN -> "🏃"
@@ -233,6 +235,7 @@ fun JumpRopeAppScreen(
                     uiState = uiState,
                     analyzerExecutor = analyzerExecutor,
                     onRequestCameraPermission = onRequestCameraPermission,
+                    onOpenCameraSettings = onOpenCameraSettings,
                     onFlipCamera = onFlipCamera,
                     onConfigureTraining = onConfigureTraining,
                     onConfigureMetronome = onConfigureMetronome,
@@ -242,6 +245,9 @@ fun JumpRopeAppScreen(
                     onSetRecordingActive = onSetRecordingActive,
                     onCameraFrame = onCameraFrame,
                     onCameraError = onCameraError,
+                    onCameraReadyChanged = onCameraReadyChanged,
+                    onRetryCamera = onRetryCamera,
+                    onRecordingFinalized = onRecordingFinalized,
                 )
 
                 AppTab.HISTORY -> HistoryPane(
@@ -251,9 +257,8 @@ fun JumpRopeAppScreen(
                     onExportCsvClick = onExportCsvClick,
                     onExportJsonClick = onExportJsonClick,
                     onImportJsonClick = onImportJsonClick,
-                    onReplayLocalVideo = { file ->
-                        onAnalyzeReplayUri(Uri.fromFile(file))
-                    },
+                    availableRecordings = uiState.replayState.savedLocalRecordings,
+                    onReplayLocalVideo = onAnalyzeSessionVideo,
                 )
 
                 AppTab.STATS -> StatisticsPane(
@@ -265,15 +270,32 @@ fun JumpRopeAppScreen(
                 AppTab.REPLAY -> ReplayVerificationPane(
                     replayState = uiState.replayState,
                     onPickVideoClick = onPickReplayVideoClick,
-                    onSelectSavedRecording = { file ->
-                        onAnalyzeReplayUri(Uri.fromFile(file))
-                    },
+                    onCancelAnalysis = onCancelReplayAnalysis,
+                    onSelectSavedRecording = onAnalyzeLocalRecording,
                     onDeleteSavedRecording = onDeleteLocalRecording,
                     onUpdateManualTruthInput = onUpdateManualTruthInput,
                     onSyncReplayTimeMs = onSyncReplayTimeMs,
                 )
             }
         }
+    }
+
+    leaveTrainingFor?.let { tab ->
+        val isCountdown = uiState.sessionSnapshot.phase == SessionPhase.COUNTDOWN
+        AlertDialog(
+            onDismissRequest = { leaveTrainingFor = null },
+            title = { Text(if (isCountdown) "取消倒数并离开？" else "中断本场训练？") },
+            text = { if (!isCountdown) Text("已确认的次数会保存为一条中断记录。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    leaveTrainingFor = null
+                    onSelectTab(tab)
+                }) { Text("离开训练") }
+            },
+            dismissButton = {
+                TextButton(onClick = { leaveTrainingFor = null }) { Text("留在训练") }
+            },
+        )
     }
 
     if (showSettingsSheet) {
@@ -289,21 +311,25 @@ fun JumpRopeAppScreen(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
 private fun TrainingPane(
     uiState: JumpRopeUiState,
     analyzerExecutor: ExecutorService,
     onRequestCameraPermission: () -> Unit,
+    onOpenCameraSettings: () -> Unit,
     onFlipCamera: () -> Unit,
     onConfigureTraining: (TrainingMode, Int, Int) -> Unit,
     onConfigureMetronome: (Boolean, Int) -> Unit,
-    onStartTraining: (File?) -> Unit,
+    onStartTraining: (File?) -> Boolean,
     onStopTrainingEarly: () -> Unit,
     onCreateRecordingFile: () -> File,
     onSetRecordingActive: (Boolean) -> Unit,
-    onCameraFrame: (ImageProxy) -> Unit,
+    onCameraFrame: (ImageProxy, Boolean) -> Unit,
     onCameraError: (String?) -> Unit,
+    onCameraReadyChanged: (Boolean) -> Unit,
+    onRetryCamera: () -> Unit,
+    onRecordingFinalized: (File, Boolean, Boolean) -> Unit,
 ) {
     val snap = uiState.sessionSnapshot
     val isRunning = snap.phase == SessionPhase.COUNTDOWN ||
@@ -314,6 +340,9 @@ private fun TrainingPane(
     var showCustomCountDialog by rememberSaveable { mutableStateOf(false) }
     var showCustomMetronomeCountDialog by rememberSaveable { mutableStateOf(false) }
     var pendingRecordingFile by remember { mutableStateOf<File?>(null) }
+    var changeTraining by rememberSaveable { mutableStateOf(false) }
+    var canRecord by remember { mutableStateOf(false) }
+    var cameraRetry by remember { mutableStateOf(0) }
 
     Column(
         modifier = Modifier
@@ -356,22 +385,29 @@ private fun TrainingPane(
                     Button(onClick = onRequestCameraPermission) {
                         Text("授予相机权限")
                     }
+                    TextButton(onClick = onOpenCameraSettings) { Text("打开系统权限设置") }
                 }
             } else {
                 Box(modifier = Modifier.fillMaxSize()) {
                     CameraPreviewWithVideoAndAnalyzer(
                         isFrontCamera = uiState.isFrontCamera,
+                        enableVideo = uiState.recordSessionVideo,
+                        retry = cameraRetry,
                         shouldRecordVideo = uiState.recordSessionVideo && isRunning,
                         recordingTargetFile = pendingRecordingFile,
                         analyzerExecutor = analyzerExecutor,
                         onFrame = onCameraFrame,
                         onRecordingStateChange = onSetRecordingActive,
+                        onRecordingFinalized = onRecordingFinalized,
+                        onPreviewReady = onCameraReadyChanged,
+                        onVideoAvailable = { canRecord = it },
                         onCameraError = onCameraError,
                     )
 
                     uiState.liveOverlayFrame?.let { frame ->
                         PoseOverlayCanvas(
                             frame = frame,
+                            fillsCanvas = false,
                             modifier = Modifier.fillMaxSize(),
                         )
                     }
@@ -398,10 +434,11 @@ private fun TrainingPane(
                             }
                             Surface(
                                 color = qualityColor.copy(alpha = 0.88f),
-                                shape = RoundedCornerShape(50),
+                                shape = RoundedCornerShape(20.dp),
+                                modifier = Modifier.weight(1f, fill = false),
                             ) {
                                 Text(
-                                    text = snap.qualityStatus.guidanceMessage,
+                                    text = if (uiState.isCameraReady) snap.qualityStatus.guidanceMessage else "正在准备相机识别",
                                     color = Color.White,
                                     style = MaterialTheme.typography.bodyMedium,
                                     fontWeight = FontWeight.Bold,
@@ -422,13 +459,22 @@ private fun TrainingPane(
                                 shape = RoundedCornerShape(10.dp),
                             ) {
                                 Text(
-                                    text = "⚠️ 本场曾出现出画或多人干扰（已标记识别缺口，不猜数）",
+                                    text = "本场出现识别缺口，成绩不参与个人最好成绩比较。",
                                     color = Color.White,
                                     style = MaterialTheme.typography.labelMedium,
                                     fontWeight = FontWeight.SemiBold,
                                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
                                 )
                             }
+                        }
+
+                        if (uiState.recordSessionVideo && uiState.isCameraReady && !canRecord) {
+                            Text(
+                                "当前镜头组合无法同时录像，仍可正常计数。",
+                                color = Color.White,
+                                style = MaterialTheme.typography.labelMedium,
+                                modifier = Modifier.background(Color.Black.copy(alpha = 0.75f)).padding(6.dp),
+                            )
                         }
 
                         if (uiState.isRecordingVideoActive) {
@@ -452,12 +498,18 @@ private fun TrainingPane(
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
                                 Text(
-                                    text = "相机/推理提示：$errMsg",
+                                    text = errMsg,
                                     color = Color.White,
                                     style = MaterialTheme.typography.labelMedium,
                                     fontWeight = FontWeight.SemiBold,
                                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                                 )
+                            }
+                            if (!isRunning) {
+                                FilledTonalButton(onClick = {
+                                    onRetryCamera()
+                                    cameraRetry++
+                                }) { Text("重试相机") }
                             }
                         }
                     }
@@ -530,11 +582,13 @@ private fun TrainingPane(
                             }
 
                             // 超大跳绳次数（108.sp，几米外清晰可读）
+                            val countText = snap.confirmedCount.toString()
                             Text(
-                                text = "${snap.confirmedCount}",
+                                text = countText,
                                 color = Color(0xFFFFEA00),
-                                fontSize = 108.sp,
+                                fontSize = (388f / countText.length).coerceAtMost(108f).sp,
                                 lineHeight = 110.sp,
+                                maxLines = 1,
                                 fontWeight = FontWeight.ExtraBold,
                                 fontFamily = FontFamily.Monospace,
                             )
@@ -575,176 +629,202 @@ private fun TrainingPane(
             }
         }
 
-        // 2. 模式选择与开始/结束操作区
-        if (!isRunning) {
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-                shape = RoundedCornerShape(18.dp),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        TrainingMode.entries.forEach { modeItem ->
-                            val selected = snap.mode == modeItem
-                            FilterChip(
-                                selected = selected,
-                                onClick = {
-                                    onConfigureTraining(
-                                        modeItem,
-                                        snap.targetDurationSec,
-                                        snap.targetCount,
-                                    )
-                                },
-                                label = {
-                                    Text(
-                                        text = modeItem.displayName,
-                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
-                                    )
-                                },
-                                modifier = Modifier.weight(1f),
-                            )
-                        }
-                    }
-
-                    if (snap.mode == TrainingMode.TIMED) {
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            listOf(30, 60, 120).forEach { sec ->
-                                FilterChip(
-                                    selected = snap.targetDurationSec == sec,
-                                    onClick = { onConfigureTraining(TrainingMode.TIMED, sec, snap.targetCount) },
-                                    label = { Text("${sec}秒") },
-                                )
-                            }
-                            val isCustom = snap.targetDurationSec !in listOf(30, 60, 120)
-                            FilterChip(
-                                selected = isCustom,
-                                onClick = { showCustomDurationDialog = true },
-                                label = {
-                                    Text(if (isCustom) "自定义(${snap.targetDurationSec}秒)" else "自定义时长")
-                                },
-                            )
-                        }
-
-                        // 计时跳专属：可选节拍器（按「时长 + 目标次数」自动计算拍频并播放木鱼节律音）
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "🥁 节拍器（木鱼节律音）",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
-                                if (snap.metronomeEnabled) {
-                                    val intervalSec = String.format(Locale.US, "%.2f", snap.metronomeIntervalMs / 1000.0)
-                                    Text(
-                                        text = "${snap.targetDurationSec}秒跳${snap.metronomeTargetCount}次 · ${snap.metronomeBpm} 拍/分（每 ${intervalSec}s 一拍）",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.primary,
-                                        fontWeight = FontWeight.Bold,
-                                    )
-                                }
-                            }
-                            Switch(
-                                checked = snap.metronomeEnabled,
-                                onCheckedChange = { enabled ->
-                                    onConfigureMetronome(enabled, snap.metronomeTargetCount)
-                                },
-                            )
-                        }
-
-                        if (snap.metronomeEnabled) {
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                listOf(60, 100, 150, 200).forEach { target ->
-                                    FilterChip(
-                                        selected = snap.metronomeTargetCount == target,
-                                        onClick = { onConfigureMetronome(true, target) },
-                                        label = { Text("目标${target}次") },
-                                    )
-                                }
-                                val isCustomMetro = snap.metronomeTargetCount !in listOf(60, 100, 150, 200)
-                                FilterChip(
-                                    selected = isCustomMetro,
-                                    onClick = { showCustomMetronomeCountDialog = true },
-                                    label = {
-                                        Text(if (isCustomMetro) "自定义(${snap.metronomeTargetCount}次)" else "自定义目标")
-                                    },
-                                )
-                            }
-                        }
-                    } else {
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            listOf(50, 100, 300, 500).forEach { count ->
-                                FilterChip(
-                                    selected = snap.targetCount == count,
-                                    onClick = { onConfigureTraining(TrainingMode.TARGET_COUNT, snap.targetDurationSec, count) },
-                                    label = { Text("${count}次") },
-                                )
-                            }
-                            val isCustom = snap.targetCount !in listOf(50, 100, 300, 500)
-                            FilterChip(
-                                selected = isCustom,
-                                onClick = { showCustomCountDialog = true },
-                                label = {
-                                    Text(if (isCustom) "自定义(${snap.targetCount}次)" else "自定义次数")
-                                },
-                            )
-                        }
-                    }
-
-                    Button(
-                        onClick = {
-                            val file = if (uiState.recordSessionVideo) onCreateRecordingFile() else null
-                            pendingRecordingFile = file
-                            onStartTraining(file)
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(56.dp),
-                        shape = RoundedCornerShape(16.dp),
-                    ) {
-                        Text(
-                            text = "开始跳绳（倒数 3 秒）",
-                            fontSize = 20.sp,
-                            fontWeight = FontWeight.Bold,
-                        )
-                    }
-                }
-            }
-        } else {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "${snap.mode.displayName} · " + when (snap.mode) {
+                    TrainingMode.TIMED -> "${snap.targetDurationSec} 秒"
+                    TrainingMode.TARGET_COUNT -> "${snap.targetCount} 次"
+                },
+                modifier = Modifier.weight(1f),
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+            )
+            TextButton(
+                enabled = !isRunning,
+                onClick = { changeTraining = true },
+            ) { Text("调整目标") }
+        }
+        if (isRunning) {
             Button(
                 onClick = onStopTrainingEarly,
+                enabled = snap.phase != SessionPhase.DRAINING_IN_FLIGHT,
                 colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFC62828)),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(56.dp),
+                modifier = Modifier.fillMaxWidth().height(56.dp),
                 shape = RoundedCornerShape(16.dp),
             ) {
                 Text(
-                    text = if (snap.phase == SessionPhase.COUNTDOWN) "取消倒数" else "提前结束并保存本场",
-                    fontSize = 20.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = Color.White,
+                    when (snap.phase) {
+                        SessionPhase.COUNTDOWN -> "取消倒数"
+                        SessionPhase.DRAINING_IN_FLIGHT -> "正在结算…"
+                        else -> "提前结束并保存本场"
+                    },
+                    fontSize = 18.sp,
                 )
+            }
+        } else {
+            Button(
+                onClick = {
+                    val file = if (uiState.recordSessionVideo && canRecord) onCreateRecordingFile() else null
+                    if (onStartTraining(file)) pendingRecordingFile = file
+                },
+                enabled = uiState.canStartTraining && !uiState.isRecordingVideoActive,
+                modifier = Modifier.fillMaxWidth().height(56.dp),
+                shape = RoundedCornerShape(16.dp),
+            ) {
+                Text(
+                    when {
+                        !uiState.hasCameraPermission -> "请先授予相机权限"
+                        uiState.isRecordingVideoActive -> "正在保存录像…"
+                        !uiState.isCameraReady -> "等待相机识别"
+                        !uiState.canStartTraining -> "请站稳并露出双肩"
+                        else -> "开始跳绳（倒数 3 秒）"
+                    },
+                    fontSize = 18.sp,
+                )
+            }
+        }
+    }
+
+    if (changeTraining) {
+        ModalBottomSheet(onDismissRequest = { changeTraining = false }) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text("训练目标", style = MaterialTheme.typography.titleLarge)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    TrainingMode.entries.forEach { modeItem ->
+                        val selected = snap.mode == modeItem
+                        FilterChip(
+                            selected = selected,
+                            onClick = {
+                                onConfigureTraining(
+                                    modeItem,
+                                    snap.targetDurationSec,
+                                    snap.targetCount,
+                                )
+                            },
+                            label = {
+                                Text(
+                                    text = modeItem.displayName,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                )
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+
+                if (snap.mode == TrainingMode.TIMED) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        listOf(30, 60, 120).forEach { sec ->
+                            FilterChip(
+                                selected = snap.targetDurationSec == sec,
+                                onClick = { onConfigureTraining(TrainingMode.TIMED, sec, snap.targetCount) },
+                                label = { Text("${sec}秒") },
+                            )
+                        }
+                        val isCustom = snap.targetDurationSec !in listOf(30, 60, 120)
+                        FilterChip(
+                            selected = isCustom,
+                            onClick = { showCustomDurationDialog = true },
+                            label = {
+                                Text(if (isCustom) "自定义(${snap.targetDurationSec}秒)" else "自定义时长")
+                            },
+                        )
+                    }
+
+                    // 计时跳专属：可选节拍器（按「时长 + 目标次数」自动计算拍频并播放木鱼节律音）
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "🥁 节拍器（木鱼节律音）",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            if (snap.metronomeEnabled) {
+                                val intervalSec = String.format(Locale.US, "%.2f", snap.metronomeIntervalMs / 1000.0)
+                                Text(
+                                    text = "${snap.targetDurationSec}秒跳${snap.metronomeTargetCount}次 · ${snap.metronomeBpm} 拍/分（每 ${intervalSec}s 一拍）",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
+                        }
+                        Switch(
+                            checked = snap.metronomeEnabled,
+                            modifier = Modifier.semantics { contentDescription = "木鱼节拍器" },
+                            onCheckedChange = { enabled ->
+                                onConfigureMetronome(enabled, snap.metronomeTargetCount)
+                            },
+                        )
+                    }
+
+                    if (snap.metronomeEnabled) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            listOf(60, 100, 150, 200).filter { it <= snap.maxMetronomeTargetCount }.forEach { target ->
+                                FilterChip(
+                                    selected = snap.metronomeTargetCount == target,
+                                    onClick = { onConfigureMetronome(true, target) },
+                                    label = { Text("目标${target}次") },
+                                )
+                            }
+                            val isCustomMetro = snap.metronomeTargetCount !in listOf(60, 100, 150, 200)
+                            FilterChip(
+                                selected = isCustomMetro,
+                                onClick = { showCustomMetronomeCountDialog = true },
+                                label = {
+                                    Text(if (isCustomMetro) "自定义(${snap.metronomeTargetCount}次)" else "自定义目标")
+                                },
+                            )
+                        }
+                    }
+                } else {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        listOf(50, 100, 300, 500).forEach { count ->
+                            FilterChip(
+                                selected = snap.targetCount == count,
+                                onClick = { onConfigureTraining(TrainingMode.TARGET_COUNT, snap.targetDurationSec, count) },
+                                label = { Text("${count}次") },
+                            )
+                        }
+                        val isCustom = snap.targetCount !in listOf(50, 100, 300, 500)
+                        FilterChip(
+                            selected = isCustom,
+                            onClick = { showCustomCountDialog = true },
+                            label = {
+                                Text(if (isCustom) "自定义(${snap.targetCount}次)" else "自定义次数")
+                            },
+                        )
+                    }
+                }
+
+                Button(onClick = { changeTraining = false }, modifier = Modifier.fillMaxWidth()) {
+                    Text("完成")
+                }
             }
         }
     }
@@ -753,9 +833,9 @@ private fun TrainingPane(
         NumberInputDialog(
             title = "设置自定义计时时长（秒）",
             initialValue = snap.targetDurationSec.toString(),
-            hint = "请输入 5 - 3600 秒",
-            onConfirm = { value ->
-                val sec = value.toIntOrNull()?.coerceIn(5, 3600) ?: 60
+            allowedRange = 5..7200,
+            unit = "秒",
+            onConfirm = { sec ->
                 onConfigureTraining(TrainingMode.TIMED, sec, snap.targetCount)
                 showCustomDurationDialog = false
             },
@@ -767,9 +847,9 @@ private fun TrainingPane(
         NumberInputDialog(
             title = "设置自定义目标次数",
             initialValue = snap.targetCount.toString(),
-            hint = "请输入 1 - 10000 次",
-            onConfirm = { value ->
-                val cnt = value.toIntOrNull()?.coerceIn(1, 10000) ?: 500
+            allowedRange = 1..20000,
+            unit = "次",
+            onConfirm = { cnt ->
                 onConfigureTraining(TrainingMode.TARGET_COUNT, snap.targetDurationSec, cnt)
                 showCustomCountDialog = false
             },
@@ -781,9 +861,9 @@ private fun TrainingPane(
         NumberInputDialog(
             title = "设置 ${snap.targetDurationSec} 秒内的节拍目标次数",
             initialValue = snap.metronomeTargetCount.toString(),
-            hint = "例如 30秒跳100次，请输入 10 - 5000",
-            onConfirm = { value ->
-                val cnt = value.toIntOrNull()?.coerceIn(10, 5000) ?: 100
+            allowedRange = 10..snap.maxMetronomeTargetCount,
+            unit = "次",
+            onConfirm = { cnt ->
                 onConfigureMetronome(true, cnt)
                 showCustomMetronomeCountDialog = false
             },
@@ -792,128 +872,11 @@ private fun TrainingPane(
     }
 }
 
-@SuppressLint("UnsafeOptInUsageError")
-@Composable
-private fun CameraPreviewWithVideoAndAnalyzer(
-    isFrontCamera: Boolean,
-    shouldRecordVideo: Boolean,
-    recordingTargetFile: File?,
-    analyzerExecutor: ExecutorService,
-    onFrame: (ImageProxy) -> Unit,
-    onRecordingStateChange: (Boolean) -> Unit,
-    onCameraError: (String?) -> Unit,
-) {
-    val context = LocalContext.current
-    val lifecycleOwner = LocalLifecycleOwner.current
-    val previewView = remember {
-        PreviewView(context).apply {
-            scaleType = PreviewView.ScaleType.FIT_CENTER
-            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
-        }
-    }
-    var cameraProvider by remember { mutableStateOf<ProcessCameraProvider?>(null) }
-    var videoCapture by remember { mutableStateOf<VideoCapture<Recorder>?>(null) }
-    var activeRecording by remember { mutableStateOf<Recording?>(null) }
-
-    DisposableEffect(Unit) {
-        val future = ProcessCameraProvider.getInstance(context)
-        val listener = Runnable {
-            runCatching { cameraProvider = future.get() }
-                .onFailure { onCameraError("相机初始化失败: ${it.message}") }
-        }
-        future.addListener(listener, ContextCompat.getMainExecutor(context))
-        onDispose {
-            runCatching { activeRecording?.stop() }
-            onRecordingStateChange(false)
-            cameraProvider?.unbindAll()
-        }
-    }
-
-    LaunchedEffect(cameraProvider, isFrontCamera) {
-        val provider = cameraProvider ?: return@LaunchedEffect
-        val preferred = if (isFrontCamera) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
-        val selector = when {
-            runCatching { provider.hasCamera(preferred) }.getOrDefault(false) -> preferred
-            runCatching { provider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA) }.getOrDefault(false) -> CameraSelector.DEFAULT_BACK_CAMERA
-            runCatching { provider.hasCamera(CameraSelector.DEFAULT_FRONT_CAMERA) }.getOrDefault(false) -> CameraSelector.DEFAULT_FRONT_CAMERA
-            else -> {
-                onCameraError("未检测到可用摄像头")
-                return@LaunchedEffect
-            }
-        }
-
-        runCatching { activeRecording?.stop() }
-        activeRecording = null
-        onRecordingStateChange(false)
-        provider.unbindAll()
-
-        @Suppress("DEPRECATION")
-        val preview = Preview.Builder()
-            .setTargetAspectRatio(AspectRatio.RATIO_4_3)
-            .build()
-            .also { it.setSurfaceProvider(previewView.surfaceProvider) }
-
-        @Suppress("DEPRECATION")
-        val analysis = ImageAnalysis.Builder()
-            .setTargetResolution(android.util.Size(480, 640))
-            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-            .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
-            .build()
-            .also { it.setAnalyzer(analyzerExecutor, onFrame) }
-
-        val recorder = Recorder.Builder()
-            .setQualitySelector(QualitySelector.from(Quality.SD))
-            .build()
-        val videoCap = VideoCapture.withOutput(recorder)
-        videoCapture = videoCap
-
-        try {
-            provider.bindToLifecycle(lifecycleOwner, selector, preview, analysis, videoCap)
-            onCameraError(null)
-        } catch (e: Exception) {
-            // 如果部分设备不支持同时绑定 VideoCapture + ImageAnalysis，自动降级只绑 Preview + ImageAnalysis
-            runCatching {
-                videoCapture = null
-                provider.unbindAll()
-                provider.bindToLifecycle(lifecycleOwner, selector, preview, analysis)
-                onCameraError(null)
-            }.onFailure { err ->
-                onCameraError("打开摄像头失败: ${err.message}")
-            }
-        }
-    }
-
-    LaunchedEffect(shouldRecordVideo, recordingTargetFile, videoCapture) {
-        val cap = videoCapture
-        if (shouldRecordVideo && recordingTargetFile != null && cap != null && activeRecording == null) {
-            runCatching {
-                val outputOptions = FileOutputOptions.Builder(recordingTargetFile).build()
-                activeRecording = cap.output
-                    .prepareRecording(context, outputOptions)
-                    .start(ContextCompat.getMainExecutor(context)) { event ->
-                        when (event) {
-                            is VideoRecordEvent.Start -> onRecordingStateChange(true)
-                            is VideoRecordEvent.Finalize -> onRecordingStateChange(false)
-                        }
-                    }
-            }
-        } else if (!shouldRecordVideo && activeRecording != null) {
-            runCatching { activeRecording?.stop() }
-            activeRecording = null
-            onRecordingStateChange(false)
-        }
-    }
-
-    AndroidView(
-        factory = { previewView },
-        modifier = Modifier.fillMaxSize(),
-    )
-}
-
 @Composable
 private fun PoseOverlayCanvas(
     frame: PoseOverlayFrame,
     modifier: Modifier = Modifier,
+    fillsCanvas: Boolean = false,
 ) {
     val connectionColor = Color(0xFF00E5FF)
     val pointColor = Color(0xFFFFEA00)
@@ -923,14 +886,16 @@ private fun PoseOverlayCanvas(
         val imgW = frame.imageWidth.toFloat().coerceAtLeast(1f)
         val imgH = frame.imageHeight.toFloat().coerceAtLeast(1f)
         val scale = min(size.width / imgW, size.height / imgH)
-        val offsetX = (size.width - imgW * scale) / 2f
-        val offsetY = (size.height - imgH * scale) / 2f
+        val scaleX = if (fillsCanvas) size.width / imgW else scale
+        val scaleY = if (fillsCanvas) size.height / imgH else scale
+        val offsetX = (size.width - imgW * scaleX) / 2f
+        val offsetY = (size.height - imgH * scaleY) / 2f
         val strokePx = 3.dp.toPx()
         val pointRadiusPx = 4.5.dp.toPx()
         val outlineRadiusPx = 6.dp.toPx()
 
         frame.poses.forEachIndexed { index, points ->
-            val isPrimary = frame.primaryPoseIndex < 0 || index == frame.primaryPoseIndex
+            val isPrimary = index == frame.primaryPoseIndex
             val lineCol = if (isPrimary) connectionColor else Color.White.copy(alpha = 0.25f)
             val dotCol = if (isPrimary) pointColor else Color.White.copy(alpha = 0.35f)
             val lineW = if (isPrimary) strokePx else strokePx * 0.55f
@@ -939,16 +904,20 @@ private fun PoseOverlayCanvas(
             for (connection in PoseLandmarker.POSE_LANDMARKS) {
                 val startPt = points.getOrNull(connection.start()) ?: continue
                 val endPt = points.getOrNull(connection.end()) ?: continue
+                if (!startPt.first.isFinite() || !startPt.second.isFinite() ||
+                    !endPt.first.isFinite() || !endPt.second.isFinite()
+                ) continue
                 drawLine(
                     color = lineCol,
-                    start = Offset(offsetX + startPt.first * scale, offsetY + startPt.second * scale),
-                    end = Offset(offsetX + endPt.first * scale, offsetY + endPt.second * scale),
+                    start = Offset(offsetX + startPt.first * scaleX, offsetY + startPt.second * scaleY),
+                    end = Offset(offsetX + endPt.first * scaleX, offsetY + endPt.second * scaleY),
                     strokeWidth = lineW,
                     cap = StrokeCap.Round,
                 )
             }
             for ((px, py) in points) {
-                val center = Offset(offsetX + px * scale, offsetY + py * scale)
+                if (!px.isFinite() || !py.isFinite()) continue
+                val center = Offset(offsetX + px * scaleX, offsetY + py * scaleY)
                 if (isPrimary) {
                     drawCircle(color = outlineColor, radius = outlineRadiusPx, center = center)
                 }
@@ -966,11 +935,15 @@ private fun HistoryPane(
     onExportCsvClick: () -> Unit,
     onExportJsonClick: () -> Unit,
     onImportJsonClick: () -> Unit,
-    onReplayLocalVideo: (File) -> Unit,
+    availableRecordings: List<File>,
+    onReplayLocalVideo: (TrainingSessionEntity) -> Unit,
 ) {
     var editingSession by remember { mutableStateOf<TrainingSessionEntity?>(null) }
     var inspectingEventsSession by remember { mutableStateOf<TrainingSessionEntity?>(null) }
     var deletingSession by remember { mutableStateOf<TrainingSessionEntity?>(null) }
+    val availablePaths = remember(availableRecordings) {
+        availableRecordings.mapTo(mutableSetOf()) { it.absolutePath }
+    }
 
     Column(
         modifier = Modifier
@@ -1040,7 +1013,8 @@ private fun HistoryPane(
                         onEditClick = { editingSession = session },
                         onInspectEventsClick = { inspectingEventsSession = session },
                         onDeleteClick = { deletingSession = session },
-                        onReplayVideoClick = { file -> onReplayLocalVideo(file) },
+                        canReplayVideo = session.localVideoPath?.let { it in availablePaths } == true,
+                        onReplayVideoClick = { onReplayLocalVideo(session) },
                     )
                 }
             }
@@ -1100,9 +1074,14 @@ private fun HistorySessionCard(
     onEditClick: () -> Unit,
     onInspectEventsClick: () -> Unit,
     onDeleteClick: () -> Unit,
-    onReplayVideoClick: (File) -> Unit,
+    canReplayVideo: Boolean,
+    onReplayVideoClick: () -> Unit,
 ) {
-    val timeFormat = remember { SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.CHINA) }
+    val timeFormat = remember(session.timeZoneId) {
+        SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.CHINA).apply {
+            timeZone = java.util.TimeZone.getTimeZone(session.timeZoneId)
+        }
+    }
     val status = SessionCompletionStatus.fromCode(session.completionStatus)
     val statusColor = when (status) {
         SessionCompletionStatus.COMPLETED -> Color(0xFF2E7D32)
@@ -1110,7 +1089,6 @@ private fun HistorySessionCard(
         SessionCompletionStatus.INTERRUPTED -> Color(0xFFC62828)
         SessionCompletionStatus.IN_PROGRESS -> Color(0xFF1565C0)
     }
-    val videoFile = session.localVideoPath?.let { File(it) }?.takeIf { it.exists() }
 
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -1183,8 +1161,8 @@ private fun HistorySessionCard(
                 TextButton(onClick = onInspectEventsClick) {
                     Text("逐跳时刻")
                 }
-                if (videoFile != null) {
-                    TextButton(onClick = { onReplayVideoClick(videoFile) }) {
+                if (canReplayVideo) {
+                    TextButton(onClick = onReplayVideoClick) {
                         Text("回放录像")
                     }
                 }
@@ -1400,7 +1378,7 @@ private fun MetricSummaryCard(
 
 @Composable
 private fun DailyTrendBarChart(items: List<DailyJumpSummary>) {
-    val maxJumps = (items.maxOfOrNull { it.totalJumps } ?: 0).coerceAtLeast(10)
+    val maxJumps = (items.maxOfOrNull { it.totalJumps } ?: 0L).coerceAtLeast(10L)
     val isCompact = items.size > 10
 
     Row(
@@ -1455,6 +1433,7 @@ private fun DailyTrendBarChart(items: List<DailyJumpSummary>) {
 private fun ReplayVerificationPane(
     replayState: ReplayUiState,
     onPickVideoClick: () -> Unit,
+    onCancelAnalysis: () -> Unit,
     onSelectSavedRecording: (File) -> Unit,
     onDeleteSavedRecording: (File) -> Unit,
     onUpdateManualTruthInput: (String) -> Unit,
@@ -1462,12 +1441,26 @@ private fun ReplayVerificationPane(
 ) {
     val result = replayState.analysisResult
     var videoViewRef by remember { mutableStateOf<VideoView?>(null) }
-    var isVideoPlaying by remember { mutableStateOf(true) }
+    var playbackPlayer by remember(result?.videoUri) { mutableStateOf<MediaPlayer?>(null) }
+    var isVideoPlaying by remember(result?.videoUri) { mutableStateOf(false) }
+    var playbackReady by remember(result?.videoUri) { mutableStateOf(false) }
+    var playbackError by remember(result?.videoUri) { mutableStateOf(false) }
+    var pendingSeekMs by remember(result?.videoUri) { mutableStateOf<Float?>(null) }
+    var recordingToDelete by remember { mutableStateOf<File?>(null) }
+    var showAllRecordings by rememberSaveable { mutableStateOf(false) }
+    var eventsPage by remember(result?.videoUri) { mutableStateOf(0) }
+    val eventsPerPage = 30
+
+    fun seekTo(positionMs: Long) {
+        val player = playbackPlayer ?: return
+        runCatching { player.seekTo(positionMs, MediaPlayer.SEEK_CLOSEST) }
+            .onFailure { videoViewRef?.seekTo(positionMs.toInt()) }
+    }
 
     // 按 VideoView 真实播放进度（33ms 轮询）锁定同步骨架与实时计数，消除异步漂移
-    LaunchedEffect(result?.videoUri, videoViewRef) {
+    LaunchedEffect(result?.videoUri, videoViewRef, playbackReady) {
         val vv = videoViewRef ?: return@LaunchedEffect
-        if (result == null) return@LaunchedEffect
+        if (result == null || !playbackReady) return@LaunchedEffect
         while (true) {
             runCatching {
                 val posMs = vv.currentPosition.toLong().coerceAtLeast(0L)
@@ -1500,7 +1493,7 @@ private fun ReplayVerificationPane(
                     fontWeight = FontWeight.Bold,
                 )
                 Text(
-                    text = "导入女儿真实跳绳短片或选择本机录像，使用与实时相机完全相同的 Pose Lite + JumpCounter 逐帧复核每一次起落事件位置，定位多计或漏计（结果不写入正式训练成绩库）。",
+                    text = "选择不超过 3 分钟的短片。在手机上估算每跳的起落时刻，复核结果独立于训练成绩。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -1525,7 +1518,11 @@ private fun ReplayVerificationPane(
                             style = MaterialTheme.typography.bodyMedium,
                             fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.weight(1f),
                         )
+                        if (replayState.isAnalyzing) {
+                            TextButton(onClick = onCancelAnalysis) { Text("取消分析") }
+                        }
                     }
                 }
             }
@@ -1547,7 +1544,9 @@ private fun ReplayVerificationPane(
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold,
                     )
-                    replayState.savedLocalRecordings.take(5).forEach { file ->
+                    val recordings = replayState.savedLocalRecordings
+                    val visibleRecordings = if (showAllRecordings) recordings else recordings.take(5)
+                    visibleRecordings.forEach { file ->
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -1564,9 +1563,14 @@ private fun ReplayVerificationPane(
                             ) {
                                 Text("复核")
                             }
-                            TextButton(onClick = { onDeleteSavedRecording(file) }) {
+                            TextButton(onClick = { recordingToDelete = file }, enabled = !replayState.isAnalyzing) {
                                 Text("删除", color = Color(0xFFC62828))
                             }
+                        }
+                    }
+                    if (recordings.size > 5) {
+                        TextButton(onClick = { showAllRecordings = !showAllRecordings }) {
+                            Text(if (showAllRecordings) "收起录像" else "查看全部录像")
                         }
                     }
                 }
@@ -1574,6 +1578,13 @@ private fun ReplayVerificationPane(
         }
 
         if (result != null) {
+            if (result.hasTrackingGap) {
+                Text(
+                    text = "片段中有画面读取失败或识别中断，建议核对这些时段。",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
             // 视频回放 + 骨架叠加画面
             Surface(
                 color = Color.Black,
@@ -1591,8 +1602,14 @@ private fun ReplayVerificationPane(
                                 setVideoURI(result.videoUri)
                                 setOnPreparedListener { mp ->
                                     mp.setVolume(0f, 0f)
-                                    start()
-                                    isVideoPlaying = true
+                                    playbackPlayer = mp
+                                    playbackReady = true
+                                }
+                                setOnErrorListener { _, _, _ ->
+                                    playbackPlayer = null
+                                    playbackReady = false
+                                    playbackError = true
+                                    true
                                 }
                                 setOnCompletionListener {
                                     isVideoPlaying = false
@@ -1606,8 +1623,13 @@ private fun ReplayVerificationPane(
                             if (view.tag != result.videoUri) {
                                 view.tag = result.videoUri
                                 view.setVideoURI(result.videoUri)
-                                view.start()
-                                isVideoPlaying = true
+                            }
+                        },
+                        onRelease = { view ->
+                            view.stopPlayback()
+                            if (videoViewRef === view) {
+                                playbackPlayer = null
+                                videoViewRef = null
                             }
                         },
                         modifier = Modifier.fillMaxSize(),
@@ -1625,6 +1647,7 @@ private fun ReplayVerificationPane(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         FilledTonalButton(
+                            enabled = playbackReady,
                             onClick = {
                                 val vv = videoViewRef ?: return@FilledTonalButton
                                 if (vv.isPlaying) {
@@ -1639,9 +1662,10 @@ private fun ReplayVerificationPane(
                             Text(if (isVideoPlaying) "暂停" else "播放")
                         }
                         FilledTonalButton(
+                            enabled = playbackReady,
                             onClick = {
                                 val vv = videoViewRef ?: return@FilledTonalButton
-                                vv.seekTo(0)
+                                seekTo(0)
                                 vv.start()
                                 isVideoPlaying = true
                                 onSyncReplayTimeMs(0L)
@@ -1667,7 +1691,22 @@ private fun ReplayVerificationPane(
                 }
             }
 
-            // 人工实数对比与逐跳事件位置核对表（对齐项目计划第 8 节）
+            if (playbackError) {
+                Text("视频分析已完成，但播放器无法打开这个文件。")
+            } else if (result.videoDurationMs > 0L) {
+                Slider(
+                    value = (pendingSeekMs ?: replayState.currentPlaybackTimeMs.toFloat())
+                        .coerceIn(0f, result.videoDurationMs.toFloat()),
+                    onValueChange = { pendingSeekMs = it },
+                    onValueChangeFinished = {
+                        pendingSeekMs?.let { seekTo(it.toLong()) }
+                        pendingSeekMs = null
+                    },
+                    valueRange = 0f..result.videoDurationMs.toFloat(),
+                    enabled = playbackReady,
+                )
+            }
+
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
                 shape = RoundedCornerShape(16.dp),
@@ -1701,40 +1740,41 @@ private fun ReplayVerificationPane(
                         if (manualCount != null) {
                             val diff = result.totalConfirmedJumps - manualCount
                             val diffText = when {
-                                diff == 0 -> "原始总数差: 0 次"
-                                diff > 0 -> "原始总数差: +$diff 次"
-                                else -> "原始总数差: $diff 次"
+                                diff == 0 -> "总数相同"
+                                diff > 0 -> "识别总数多 $diff 次"
+                                else -> "识别总数少 ${-diff} 次"
                             }
-                            val pass100Target = abs(diff) <= 2
-                            Surface(
-                                color = if (pass100Target) Color(0xFFE8F5E9) else Color(0xFFFFEBEE),
-                                shape = RoundedCornerShape(10.dp),
-                            ) {
-                                Text(
-                                    text = diffText,
-                                    color = if (pass100Target) Color(0xFF2E7D32) else Color(0xFFC62828),
-                                    fontWeight = FontWeight.Bold,
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                                )
-                            }
+                            Text(diffText, style = MaterialTheme.typography.bodyMedium)
                         }
                     }
 
+                    if (replayState.manualTruthCountInput.isNotBlank()) {
+                        Text("总数差可能同时包含漏计和多计。可点下方时刻逐跳核对。", style = MaterialTheme.typography.bodySmall)
+                    }
                     HorizontalDivider()
                     Text(
-                        text = "逐跳确认事件位置（共 ${result.jumpEvents.size} 次）：",
+                        text = "逐跳估算时刻（共 ${result.jumpEvents.size} 次）：",
                         style = MaterialTheme.typography.labelLarge,
                         fontWeight = FontWeight.Bold,
                     )
 
                     if (result.jumpEvents.isEmpty()) {
                         Text(
-                            text = "该片段未检测到有效完整跳跃（若为静止/捡绳/弯腰负样本片段，则 0 次代表无误加）。",
+                            text = "这段视频中识别到 0 次完整跳跃。",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     } else {
-                        result.jumpEvents.forEach { ev ->
+                        val pageCount = (result.jumpEvents.size + eventsPerPage - 1) / eventsPerPage
+                        val page = eventsPage.coerceIn(0, pageCount - 1)
+                        if (pageCount > 1) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                TextButton(onClick = { eventsPage = page - 1 }, enabled = page > 0) { Text("上一页") }
+                                Text("${page + 1} / $pageCount")
+                                TextButton(onClick = { eventsPage = page + 1 }, enabled = page < pageCount - 1) { Text("下一页") }
+                            }
+                        }
+                        result.jumpEvents.drop(page * eventsPerPage).take(eventsPerPage).forEach { ev ->
                             val t0 = String.format(Locale.US, "%.2fs", ev.takeoffTimestampMs / 1000f)
                             val tp = String.format(Locale.US, "%.2fs", ev.peakTimestampMs / 1000f)
                             val tl = String.format(Locale.US, "%.2fs", ev.landingTimestampMs / 1000f)
@@ -1747,15 +1787,15 @@ private fun ReplayVerificationPane(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clickable {
-                                        val seekTarget = (ev.takeoffTimestampMs - 150L).coerceAtLeast(0L).toInt()
+                                        val seekTarget = (ev.takeoffTimestampMs - 150L).coerceAtLeast(0L)
                                         videoViewRef?.let { vv ->
-                                            vv.seekTo(seekTarget)
+                                            seekTo(seekTarget)
                                             if (!vv.isPlaying) {
                                                 vv.start()
                                                 isVideoPlaying = true
                                             }
                                         }
-                                        onSyncReplayTimeMs(ev.takeoffTimestampMs)
+                                        onSyncReplayTimeMs(seekTarget)
                                     },
                             ) {
                                 Text(
@@ -1772,6 +1812,23 @@ private fun ReplayVerificationPane(
             }
         }
     }
+
+    recordingToDelete?.let { file ->
+        AlertDialog(
+            onDismissRequest = { recordingToDelete = null },
+            title = { Text("删除这段本地录像？") },
+            text = { Text("对应的训练成绩会保留。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    recordingToDelete = null
+                    onDeleteSavedRecording(file)
+                }) { Text("删除录像", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { recordingToDelete = null }) { Text("取消") }
+            },
+        )
+    }
 }
 
 @Composable
@@ -1782,9 +1839,11 @@ private fun SettingsSheet(
     onToggleMute: () -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val isSessionBusy = uiState.sessionSnapshot.isInProgress
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
             .padding(horizontal = 24.dp, vertical = 16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
@@ -1807,11 +1866,9 @@ private fun SettingsSheet(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            val isSessionBusy = uiState.sessionSnapshot.phase == SessionPhase.COUNTDOWN ||
-                uiState.sessionSnapshot.phase == SessionPhase.ACTIVE ||
-                uiState.sessionSnapshot.phase == SessionPhase.DRAINING_IN_FLIGHT
             Switch(
                 checked = uiState.recordSessionVideo,
+                modifier = Modifier.semantics { contentDescription = "保存训练录像" },
                 onCheckedChange = onToggleRecordVideo,
                 enabled = !isSessionBusy,
             )
@@ -1834,6 +1891,7 @@ private fun SettingsSheet(
             }
             Switch(
                 checked = !uiState.isMuted,
+                modifier = Modifier.semantics { contentDescription = "提示音" },
                 onCheckedChange = { onToggleMute() },
             )
         }
@@ -1855,7 +1913,9 @@ private fun SettingsSheet(
             }
             Switch(
                 checked = uiState.useGpuDelegate,
+                modifier = Modifier.semantics { contentDescription = "GPU 加速" },
                 onCheckedChange = onToggleGpuDelegate,
+                enabled = !isSessionBusy,
             )
         }
 
@@ -1996,25 +2056,28 @@ private fun JumpEventsDetailDialog(
 private fun NumberInputDialog(
     title: String,
     initialValue: String,
-    hint: String,
-    onConfirm: (String) -> Unit,
+    allowedRange: IntRange,
+    unit: String,
+    onConfirm: (Int) -> Unit,
     onDismiss: () -> Unit,
 ) {
     var text by rememberSaveable { mutableStateOf(initialValue) }
+    val parsed = text.toIntOrNull()?.takeIf { it in allowedRange }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(title) },
         text = {
             OutlinedTextField(
                 value = text,
-                onValueChange = { text = it.filter { ch -> ch.isDigit() } },
-                label = { Text(hint) },
+                onValueChange = { text = it.filter { ch -> ch in '0'..'9' }.take(8) },
+                label = { Text("${allowedRange.first}–${allowedRange.last} $unit") },
+                isError = text.isNotEmpty() && parsed == null,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                 singleLine = true,
             )
         },
         confirmButton = {
-            TextButton(onClick = { onConfirm(text) }) {
+            TextButton(enabled = parsed != null, onClick = { parsed?.let(onConfirm) }) {
                 Text("确定")
             }
         },

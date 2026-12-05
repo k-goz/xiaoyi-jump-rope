@@ -1,3 +1,4 @@
+import java.util.Properties
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
@@ -15,22 +16,31 @@ android {
         applicationId = "com.xiaoyi.jumprope"
         minSdk = libs.versions.minSdk.get().toInt()
         targetSdk = libs.versions.targetSdk.get().toInt()
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     val localKeystore = rootProject.file("keystore/xiaoyi-release.jks")
     val hasLocalKeystore = localKeystore.exists()
+    val localSigningProperties = Properties().apply {
+        val file = rootProject.file("keystore/signing.properties")
+        if (file.isFile) file.inputStream().use { load(it) }
+    }
+
+    fun signingValue(property: String, environment: String): String =
+        providers.environmentVariable(environment).orNull
+            ?: localSigningProperties.getProperty(property)
+            ?: error("Missing $environment. Set it or configure keystore/signing.properties.")
 
     signingConfigs {
         if (hasLocalKeystore) {
             create("familySigning") {
                 storeFile = localKeystore
-                storePassword = System.getenv("XIAOYI_KEYSTORE_PASSWORD") ?: "xiaoyi2026"
-                keyAlias = System.getenv("XIAOYI_KEY_ALIAS") ?: "xiaoyi_key"
-                keyPassword = System.getenv("XIAOYI_KEY_PASSWORD") ?: "xiaoyi2026"
+                storePassword = signingValue("storePassword", "XIAOYI_KEYSTORE_PASSWORD")
+                keyAlias = signingValue("keyAlias", "XIAOYI_KEY_ALIAS")
+                keyPassword = signingValue("keyPassword", "XIAOYI_KEY_PASSWORD")
             }
         }
     }
@@ -96,7 +106,6 @@ dependencies {
     implementation(libs.androidx.compose.ui.graphics)
     implementation(libs.androidx.compose.ui.tooling.preview)
     implementation(libs.androidx.compose.material3)
-    implementation("androidx.compose.material:material-icons-extended")
     debugImplementation(libs.androidx.compose.ui.tooling)
 
     implementation(libs.androidx.camera.core)

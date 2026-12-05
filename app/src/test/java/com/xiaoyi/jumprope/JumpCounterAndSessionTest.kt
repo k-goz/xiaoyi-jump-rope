@@ -310,7 +310,7 @@ class JumpCounterAndSessionTest {
 
         val summary = StatisticsCalculator.compute(sessions, today = today)
         // 今日总数 = 140 + 180(修正值) + 500 = 820
-        assertEquals(820, summary.todayTotalJumps)
+        assertEquals(820L, summary.todayTotalJumps)
         assertEquals(3, summary.todaySessionCount)
 
         // PB 榜只有 s1 (60秒 140次)，s2 因手动修正被排除，s3 因识别缺口被排除
@@ -532,6 +532,37 @@ class JumpCounterAndSessionTest {
         assertEquals(100, snap.metronomeTargetCount)
         assertEquals(200, snap.metronomeBpm)
         assertEquals(300.0, snap.metronomeIntervalMs, 0.01)
+
+        // 开启木鱼节拍器时，普通单跳不触发计数滴声（避免与木鱼混音混乱），关闭节拍器时正常触发
+        val ticksWithMetronome = mutableListOf<Int>()
+        var elapsed = 10_000L
+        val metroController = SessionController(
+            monotonicClockMs = { elapsed },
+            onPlayJumpTick = { ticksWithMetronome.add(it) },
+        )
+        metroController.configureMode(TrainingMode.TIMED, newTargetDurationSec = 30)
+        metroController.configureMetronome(enabled = true, newMetronomeTargetCount = 100)
+        metroController.startCountdown()
+        for (i in 0 until 8) {
+            elapsed = 12_700L + i * 33L
+            metroController.onPoseFrame(PoseFrameInput(elapsed, listOf(buildPose(0f))))
+        }
+        elapsed = 13_000L
+        metroController.onClockTick()
+        var t = 13_033L
+        repeat(3) {
+            for (f in 1..8) {
+                elapsed = t
+                val offset = (sin(f * PI / 8.0) * 0.032f).toFloat()
+                metroController.onPoseFrame(PoseFrameInput(t, listOf(buildPose(offset))))
+                t += 33L
+            }
+            elapsed = t
+            metroController.onPoseFrame(PoseFrameInput(t, listOf(buildPose(0f))))
+            t += 33L
+        }
+        assertEquals(3, metroController.onClockTick().confirmedCount)
+        assertTrue("开启节拍器时普通单跳应自动静默计数滴声", ticksWithMetronome.isEmpty())
     }
 
     @Test

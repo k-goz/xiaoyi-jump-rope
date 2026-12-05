@@ -10,6 +10,7 @@
 .cxx/
 
 # 严禁将签名密钥与儿童跳绳原始视频提交至 Git 仓库
+/keystore/signing.properties
 keystore/*.jks
 keystore/*.keystore
 *.jks

@@ -5,9 +5,11 @@ import android.media.AudioFormat
 import android.media.AudioTrack
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.PI
 import kotlin.math.exp
 import kotlin.math.sin
+import kotlin.math.tanh
 
 /**
  * 纯本地离线提示音播放器。
@@ -20,11 +22,12 @@ import kotlin.math.sin
 class SoundCuePlayer {
     private val audioExecutor = Executors.newSingleThreadExecutor()
     private val metronomeExecutor = Executors.newSingleThreadExecutor()
-    private val isBusy = AtomicBoolean(false)
+    private val pendingCues = AtomicInteger(0)
     private val isMetronomeBusy = AtomicBoolean(false)
+    private val metronomeGeneration = AtomicInteger(0)
 
-    private val metronomeNormalPcm: ShortArray = buildWoodblockPcm(baseFreqHz = 480.0, volume = 0.85)
-    private val metronomeAccentPcm: ShortArray = buildWoodblockPcm(baseFreqHz = 640.0, volume = 0.95)
+    private val metronomeNormalPcm: ShortArray = buildWoodblockPcm(baseFreqHz = 820.0, volume = 1.0)
+    private val metronomeAccentPcm: ShortArray = buildWoodblockPcm(baseFreqHz = 1080.0, volume = 1.0)
 
     @Volatile
     var isMuted: Boolean = false
@@ -50,7 +53,7 @@ class SoundCuePlayer {
         }
     }
 
-    /** 每完成一次跳跃的轻快短促滴声（高频跳绳时若前一音未播完自动跳过普通滴声，绝不阻塞结束音） */
+    /** 每完成一次跳跃的轻快短促滴声（音量调轻更柔和，不刺耳；开启节拍器时由 SessionController 自动避让普通滴声） */
     fun playJumpTick(count: Int) {
         if (isMuted) return
         val isMilestone = count > 0 && count % 50 == 0
@@ -59,12 +62,12 @@ class SoundCuePlayer {
                 // 每 50 / 100 次里程碑双音激励
                 playToneSequence(
                     listOf(
-                        ToneSpec(freqHz = 1046.5, durationMs = 70, volume = 0.80),
-                        ToneSpec(freqHz = 1567.98, durationMs = 110, volume = 0.85),
+                        ToneSpec(freqHz = 1046.5, durationMs = 65, volume = 0.55),
+                        ToneSpec(freqHz = 1567.98, durationMs = 100, volume = 0.60),
                     )
                 )
             } else {
-                playToneSequence(listOf(ToneSpec(freqHz = 1174.66, durationMs = 28, volume = 0.45)))
+                playToneSequence(listOf(ToneSpec(freqHz = 1174.66, durationMs = 24, volume = 0.24)))
             }
         }
     }
@@ -84,14 +87,14 @@ class SoundCuePlayer {
         }
     }
 
-    /** 识别缺口（出画/多人干扰）低音提醒 */
+    /** 识别缺口（出画/多人干扰）轻柔低音提醒 */
     fun playTrackingGapWarning() {
         if (isMuted) return
         enqueue(highPriority = false) {
             playToneSequence(
                 listOf(
-                    ToneSpec(freqHz = 440.0, durationMs = 110, volume = 0.70),
-                    ToneSpec(freqHz = 330.0, durationMs = 140, volume = 0.70),
+                    ToneSpec(freqHz = 380.0, durationMs = 90, volume = 0.35),
+                    ToneSpec(freqHz = 290.0, durationMs = 110, volume = 0.35),
                 )
             )
         }
@@ -103,21 +106,27 @@ class SoundCuePlayer {
      */
     fun playMetronomeBeat(isAccent: Boolean = false) {
         if (isMuted) return
-        if (metronomeExecutor.isShutdown || isMetronomeBusy.get()) return
+        if (metronomeExecutor.isShutdown || !isMetronomeBusy.compareAndSet(false, true)) return
+        val generation = metronomeGeneration.get()
         runCatching {
             metronomeExecutor.execute {
-                isMetronomeBusy.set(true)
                 try {
-                    playPrebuiltPcm(
-                        pcm = if (isAccent) metronomeAccentPcm else metronomeNormalPcm,
-                        sampleRate = METRONOME_SAMPLE_RATE,
-                        sleepDurationMs = 40L,
-                    )
+                    if (!isMuted && metronomeGeneration.get() == generation) {
+                        playPrebuiltPcm(
+                            pcm = if (isAccent) metronomeAccentPcm else metronomeNormalPcm,
+                            sampleRate = METRONOME_SAMPLE_RATE,
+                            sleepDurationMs = 50L,
+                        )
+                    }
                 } finally {
                     isMetronomeBusy.set(false)
                 }
             }
-        }
+        }.onFailure { isMetronomeBusy.set(false) }
+    }
+
+    fun cancelMetronomeBeats() {
+        metronomeGeneration.incrementAndGet()
     }
 
     fun release() {
@@ -126,18 +135,21 @@ class SoundCuePlayer {
     }
 
     private fun enqueue(highPriority: Boolean, block: () -> Unit) {
-        if (!highPriority && isBusy.get()) return
         if (audioExecutor.isShutdown) return
+        if (highPriority) {
+            pendingCues.incrementAndGet()
+        } else if (!pendingCues.compareAndSet(0, 1)) {
+            return
+        }
         runCatching {
             audioExecutor.execute {
-                isBusy.set(true)
                 try {
-                    block()
+                    if (!isMuted) block()
                 } finally {
-                    isBusy.set(false)
+                    pendingCues.decrementAndGet()
                 }
             }
-        }
+        }.onFailure { pendingCues.decrementAndGet() }
     }
 
     private data class ToneSpec(
@@ -217,7 +229,7 @@ class SoundCuePlayer {
 
     private fun buildWoodblockPcm(baseFreqHz: Double, volume: Double): ShortArray {
         val sampleRate = METRONOME_SAMPLE_RATE
-        val durationMs = 36
+        val durationMs = 46
         val count = (durationMs * sampleRate) / 1000
         val minBufBytes = AudioTrack.getMinBufferSize(
             sampleRate,
@@ -227,18 +239,21 @@ class SoundCuePlayer {
         val paddedSamples = maxOf(count, (minBufBytes + 1) / 2)
         val pcm = ShortArray(paddedSamples)
 
-        // 模拟经典机械/木鱼节拍器「笃」声：极快起音 + 指数衰减 + 木质 2.65 倍泛音
-        val attackSamples = (sampleRate * 0.0012).toInt().coerceAtLeast(1)
+        // 针对手机外放扬声器调音的高穿透木鱼「笃」声：
+        // 820Hz/1080Hz 落在手机喇叭最响亮的黄金频段，配合 2.1x 木质泛音与 tanh 软限幅大幅提升响度而不破音
+        val attackSamples = (sampleRate * 0.0010).toInt().coerceAtLeast(1)
         for (i in 0 until count) {
             val tSec = i.toDouble() / sampleRate
             val env = if (i < attackSamples) {
                 i.toDouble() / attackSamples
             } else {
-                exp(-tSec / 0.0085)
+                exp(-tSec / 0.013)
             }
             val fundamental = sin(2.0 * PI * baseFreqHz * tSec)
-            val overtone = 0.28 * sin(2.0 * PI * (baseFreqHz * 2.65) * tSec) * exp(-tSec / 0.0035)
-            val mixed = (fundamental + overtone) * volume * env * Short.MAX_VALUE
+            val overtone = 0.42 * sin(2.0 * PI * (baseFreqHz * 2.12) * tSec) * exp(-tSec / 0.0055)
+            val clickTransient = 0.30 * sin(2.0 * PI * (baseFreqHz * 3.4) * tSec) * exp(-tSec / 0.0020)
+            val boosted = tanh((fundamental + overtone + clickTransient) * 1.65)
+            val mixed = boosted * volume * env * Short.MAX_VALUE
             pcm[i] = mixed.toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
         }
         return pcm

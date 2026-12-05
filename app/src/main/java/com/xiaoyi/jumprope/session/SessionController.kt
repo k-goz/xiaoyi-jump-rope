@@ -24,6 +24,12 @@ enum class SessionPhase {
     FINISHED,
 }
 
+private const val MAX_METRONOME_BPM = 360
+private const val MAX_METRONOME_COUNT = 5000
+
+private fun maxMetronomeCount(durationSec: Int): Int =
+    (durationSec * MAX_METRONOME_BPM / 60).coerceAtMost(MAX_METRONOME_COUNT)
+
 data class SessionSnapshot(
     val sessionId: String? = null,
     val phase: SessionPhase = SessionPhase.IDLE,
@@ -51,6 +57,13 @@ data class SessionSnapshot(
     val lastInferenceLatencyMs: Long = 0L,
     val selectedPoseIndex: Int = -1,
 ) {
+    val isInProgress: Boolean
+        get() = phase == SessionPhase.COUNTDOWN ||
+            phase == SessionPhase.ACTIVE || phase == SessionPhase.DRAINING_IN_FLIGHT
+
+    val maxMetronomeTargetCount: Int
+        get() = maxMetronomeCount(targetDurationSec)
+
     /** 计时跳节拍器每分钟拍数（BPM） */
     val metronomeBpm: Int
         get() = if (targetDurationSec > 0) {
@@ -111,6 +124,8 @@ class SessionController(
 
     private var isSettled: Boolean = false
     private var finalTotalDurationMs: Long = 0L
+    private var finalConfirmedCount: Int = 0
+    private var finalHasTrackingGap: Boolean = false
     private var finalCompletionStatus: SessionCompletionStatus? = null
     private var statusBannerMessage: String? = null
     private var activeVideoPath: String? = null
@@ -118,7 +133,9 @@ class SessionController(
     private var lastSubmittedBeforeDeadlineMs: Long = -1L
     private var lastProcessedCaptureMs: Long = -1L
     private var lastCheckpointElapsedMs: Long = 0L
-    private var lastGapWarningElapsedMs: Long = 0L
+    private var lastGapWarningElapsedMs: Long? = null
+    private var trackingGapWithoutResult: Boolean = false
+    private val serializedEvents = StringBuilder()
 
     // 实时推理帧率与延迟统计
     private val recentFrameTimestamps = ArrayDeque<Long>()
@@ -144,6 +161,8 @@ class SessionController(
         mode = newMode
         targetDurationSec = newTargetDurationSec.coerceIn(5, 7200)
         targetCount = newTargetCount.coerceIn(1, 20000)
+        metronomeTargetCount = metronomeTargetCount.coerceAtMost(maxMetronomeCount(targetDurationSec))
+        currentSessionId = null
         phase = SessionPhase.IDLE
         finalCompletionStatus = null
         statusBannerMessage = null
@@ -158,13 +177,16 @@ class SessionController(
             return buildSnapshotLocked(monotonicClockMs())
         }
         metronomeEnabled = enabled
-        metronomeTargetCount = newMetronomeTargetCount.coerceIn(10, 5000)
+        metronomeTargetCount = newMetronomeTargetCount.coerceIn(10, maxMetronomeCount(targetDurationSec))
         return buildSnapshotLocked(monotonicClockMs())
     }
 
     /** 启动 3 秒倒数 */
     fun startCountdown(recordingVideoPath: String? = null): SessionSnapshot = synchronized(lock) {
         val nowElapsed = monotonicClockMs()
+        if (phase != SessionPhase.IDLE && phase != SessionPhase.FINISHED) {
+            return buildSnapshotLocked(nowElapsed)
+        }
         currentSessionId = UUID.randomUUID().toString()
         phase = SessionPhase.COUNTDOWN
         countdownStartElapsedMs = nowElapsed
@@ -176,6 +198,9 @@ class SessionController(
         activeVideoPath = recordingVideoPath
         lastSubmittedBeforeDeadlineMs = -1L
         lastProcessedCaptureMs = -1L
+        lastGapWarningElapsedMs = null
+        trackingGapWithoutResult = false
+        serializedEvents.clear()
         jumpCounter.beginSessionKeepingCalibration()
         onPlayCountdownTick()
         return buildSnapshotLocked(nowElapsed)
@@ -183,13 +208,43 @@ class SessionController(
 
     /** 登记已送入推理管线的相机帧采集时间戳（用于计时截止时判断是否还有在途帧） */
     fun registerSubmittedFrame(captureTimestampMs: Long) = synchronized(lock) {
-        if (phase == SessionPhase.ACTIVE) {
-            if (mode == TrainingMode.TIMED && captureTimestampMs <= deadlineElapsedMs) {
-                if (captureTimestampMs > lastSubmittedBeforeDeadlineMs) {
-                    lastSubmittedBeforeDeadlineMs = captureTimestampMs
-                }
-            }
+        val start = if (phase == SessionPhase.COUNTDOWN) {
+            countdownStartElapsedMs + COUNTDOWN_DURATION_MS
+        } else {
+            t0ElapsedMs
         }
+        if ((phase == SessionPhase.COUNTDOWN || phase == SessionPhase.ACTIVE ||
+                phase == SessionPhase.DRAINING_IN_FLIGHT) &&
+            mode == TrainingMode.TIMED &&
+            captureTimestampMs >= start &&
+            captureTimestampMs <= start + targetDurationSec * 1000L
+        ) {
+            lastSubmittedBeforeDeadlineMs = maxOf(lastSubmittedBeforeDeadlineMs, captureTimestampMs)
+        }
+    }
+
+    fun unregisterSubmittedFrame(captureTimestampMs: Long) = synchronized(lock) {
+        if (lastSubmittedBeforeDeadlineMs == captureTimestampMs) {
+            lastSubmittedBeforeDeadlineMs = lastProcessedCaptureMs
+        }
+    }
+
+    fun clearRecordingPath(path: String) = synchronized(lock) {
+        if (activeVideoPath == path) activeVideoPath = null
+    }
+
+    fun resetPoseTracking(): SessionSnapshot = synchronized(lock) {
+        if (phase == SessionPhase.ACTIVE || phase == SessionPhase.DRAINING_IN_FLIGHT) {
+            return buildSnapshotLocked(monotonicClockMs())
+        }
+        jumpCounter.reset()
+        recentFrameTimestamps.clear()
+        lastFrameIntervalMs = 0L
+        lastInferenceLatencyMs = 0L
+        effectiveFps = 0f
+        latestQualityStatus = SessionSnapshot().qualityStatus
+        latestSelectedPoseIndex = -1
+        buildSnapshotLocked(monotonicClockMs())
     }
 
     /** 周期性驱动会话时钟（例如每 50ms 由协程调用，或每帧调用） */
@@ -208,15 +263,14 @@ class SessionController(
     ): SessionSnapshot = synchronized(lock) {
         val nowElapsed = monotonicClockMs()
         updateFpsMetricsLocked(frameInput.timestampMs, inferenceLatencyMs)
+        registerSubmittedFrame(frameInput.timestampMs)
         advanceClockLocked(nowElapsed)
 
         // 待机或倒计时阶段：仅运行姿态质量引导与基线预热，不计入正式训练次数
         if (phase == SessionPhase.IDLE || phase == SessionPhase.COUNTDOWN || phase == SessionPhase.FINISHED) {
-            if (phase != SessionPhase.FINISHED) {
-                val previewOut = jumpCounter.processFrame(frameInput, isSessionActive = false)
-                latestQualityStatus = previewOut.qualityStatus
-                latestSelectedPoseIndex = previewOut.selectedPoseIndex
-            }
+            val previewOut = jumpCounter.processFrame(frameInput, isSessionActive = false)
+            latestQualityStatus = previewOut.qualityStatus
+            latestSelectedPoseIndex = previewOut.selectedPoseIndex
             return buildSnapshotLocked(nowElapsed)
         }
 
@@ -227,23 +281,16 @@ class SessionController(
 
         val captureTs = frameInput.timestampMs
         // 严格过滤早于 t0 的旧帧
-        if (captureTs < t0ElapsedMs) {
+        if (captureTs < t0ElapsedMs || captureTs <= lastProcessedCaptureMs) {
             return buildSnapshotLocked(nowElapsed)
         }
 
         // 计时模式下：严格过滤采集时刻晚于 deadlineElapsedMs 的帧
         if (mode == TrainingMode.TIMED && captureTs > deadlineElapsedMs) {
-            if (phase == SessionPhase.DRAINING_IN_FLIGHT) {
-                settleSessionLocked(
-                    status = SessionCompletionStatus.COMPLETED,
-                    durationMs = targetDurationSec * 1000L,
-                    banner = "计时结束！共完成 ${jumpCounter.confirmedCount} 次",
-                )
-            }
             return buildSnapshotLocked(nowElapsed)
         }
 
-        val prevGap = jumpCounter.hasTrackingGapInSession
+        val previousQualityWasGap = latestQualityStatus.isTrackingGap
         val output: JumpCounterFrameOutput = jumpCounter.processFrame(
             input = frameInput,
             isSessionActive = true,
@@ -252,13 +299,13 @@ class SessionController(
         latestQualityStatus = output.qualityStatus
         latestSelectedPoseIndex = output.selectedPoseIndex
 
-        if (!prevGap && jumpCounter.hasTrackingGapInSession && (nowElapsed - lastGapWarningElapsedMs > 2000L)) {
-            lastGapWarningElapsedMs = nowElapsed
-            onPlayTrackingGapWarning()
+        if (!previousQualityWasGap && output.qualityStatus.isTrackingGap) {
+            warnTrackingGapLocked(nowElapsed)
         }
 
         val event: JumpEvent? = output.jumpEvent
         if (event != null) {
+            appendJumpEventLocked(event)
             // 计数跳模式：到达目标次数第 N 次确认落地时，立即结算一次！
             if (mode == TrainingMode.TARGET_COUNT && output.confirmedCount >= targetCount) {
                 val exactDurationMs = (event.landingTimestampMs - t0ElapsedMs).coerceAtLeast(1L)
@@ -270,9 +317,14 @@ class SessionController(
                 )
                 return buildSnapshotLocked(nowElapsed)
             } else {
-                onPlayJumpTick(output.confirmedCount)
-                // 轻量检查点：每 5 次跳跃或间隔 4 秒保存一次 IN_PROGRESS 检查点
-                if (output.confirmedCount % 5 == 0 || (nowElapsed - lastCheckpointElapsedMs) >= 4000L) {
+                // 当计时跳开启木鱼节拍器时，自动静默普通单跳「滴」声（仅保留每 50/100 次里程碑轻响），
+                // 彻底避免计数音与木鱼声混在一起变成“交响乐”，让孩子清晰听清每一拍木鱼节奏！
+                val isMetronomeActive = mode == TrainingMode.TIMED && metronomeEnabled
+                val isMilestone = output.confirmedCount > 0 && output.confirmedCount % 50 == 0
+                if (!isMetronomeActive || isMilestone) {
+                    onPlayJumpTick(output.confirmedCount)
+                }
+                if (phase == SessionPhase.ACTIVE && output.confirmedCount % 5 == 0) {
                     saveCheckpointLocked(nowElapsed)
                 }
             }
@@ -284,11 +336,7 @@ class SessionController(
                 lastProcessedCaptureMs >= lastSubmittedBeforeDeadlineMs ||
                 nowElapsed >= drainDeadlineElapsedMs
             if (allInFlightDrained) {
-                settleSessionLocked(
-                    status = SessionCompletionStatus.COMPLETED,
-                    durationMs = targetDurationSec * 1000L,
-                    banner = "计时结束！共完成 ${jumpCounter.confirmedCount} 次",
-                )
+                completeTimedSessionLocked()
             }
         }
 
@@ -304,12 +352,15 @@ class SessionController(
             statusBannerMessage = "已取消倒数"
             return buildSnapshotLocked(nowElapsed)
         }
-        if ((phase == SessionPhase.ACTIVE || phase == SessionPhase.DRAINING_IN_FLIGHT) && !isSettled) {
+        if (phase == SessionPhase.ACTIVE || phase == SessionPhase.DRAINING_IN_FLIGHT) {
+            advanceClockLocked(nowElapsed)
+        }
+        if (phase == SessionPhase.ACTIVE) {
             val elapsed = (nowElapsed - t0ElapsedMs).coerceAtLeast(0L)
             settleSessionLocked(
                 status = SessionCompletionStatus.EARLY_STOP,
                 durationMs = elapsed,
-                banner = "已提前结束，保存已完成 ${jumpCounter.confirmedCount} 次（标注未完成）",
+                banner = "已提前结束，识别到 ${jumpCounter.confirmedCount} 次",
             )
         }
         return buildSnapshotLocked(nowElapsed)
@@ -327,12 +378,17 @@ class SessionController(
             statusBannerMessage = "倒数因${reason}已取消，请重新开始"
             return buildSnapshotLocked(nowElapsed)
         }
-        if ((phase == SessionPhase.ACTIVE || phase == SessionPhase.DRAINING_IN_FLIGHT) && !isSettled) {
+        if (phase == SessionPhase.ACTIVE || phase == SessionPhase.DRAINING_IN_FLIGHT) {
+            advanceClockLocked(nowElapsed)
+        }
+        if (phase == SessionPhase.DRAINING_IN_FLIGHT) {
+            completeTimedSessionLocked()
+        } else if (phase == SessionPhase.ACTIVE) {
             val elapsed = (nowElapsed - t0ElapsedMs).coerceAtLeast(0L)
             settleSessionLocked(
                 status = SessionCompletionStatus.INTERRUPTED,
                 durationMs = elapsed,
-                banner = "训练因${reason}已中断，已保存已识别 ${jumpCounter.confirmedCount} 次（标注中断）",
+                banner = "训练因${reason}已中断，识别到 ${jumpCounter.confirmedCount} 次",
             )
         }
         return buildSnapshotLocked(nowElapsed)
@@ -347,20 +403,20 @@ class SessionController(
                     t0ElapsedMs = countdownStartElapsedMs + COUNTDOWN_DURATION_MS
                     deadlineElapsedMs = t0ElapsedMs + targetDurationSec * 1000L
                     val wallNow = wallClockEpochMs()
-                    startWallEpochMs = wallNow
+                    startWallEpochMs = wallNow - (nowElapsed - t0ElapsedMs)
                     val zoneIdStr = timeZoneIdProvider()
                     val zoneId = runCatching { ZoneId.of(zoneIdStr) }.getOrDefault(ZoneId.systemDefault())
                     timeZoneAtStart = zoneId.id
-                    localDateAtStart = Instant.ofEpochMilli(wallNow)
+                    localDateAtStart = Instant.ofEpochMilli(startWallEpochMs)
                         .atZone(zoneId)
                         .toLocalDate()
                         .format(DateTimeFormatter.ISO_LOCAL_DATE)
 
                     jumpCounter.beginSessionKeepingCalibration()
                     phase = SessionPhase.ACTIVE
-                    lastCheckpointElapsedMs = nowElapsed
-                    saveCheckpointLocked(nowElapsed)
-                    onPlayStartGo()
+                    saveCheckpointLocked(t0ElapsedMs)
+                    if (mode != TrainingMode.TIMED || nowElapsed < deadlineElapsedMs) onPlayStartGo()
+                    advanceClockLocked(nowElapsed)
                 } else {
                     val remainingSec = ((COUNTDOWN_DURATION_MS - elapsedCountdownMs + 999L) / 1000L)
                         .toInt()
@@ -373,19 +429,29 @@ class SessionController(
             }
 
             SessionPhase.ACTIVE -> {
+                val trackingNow = if (mode == TrainingMode.TIMED) minOf(nowElapsed, deadlineElapsedMs) else nowElapsed
+                val lastFrameTime = maxOf(t0ElapsedMs, lastProcessedCaptureMs)
+                if (trackingNow - lastFrameTime > 500L) {
+                    trackingGapWithoutResult = true
+                    if (!latestQualityStatus.isTrackingGap) {
+                        latestQualityStatus = PoseQualityStatus(
+                            type = PoseQualityType.FRAME_GAP,
+                            guidanceMessage = "暂未收到姿态结果，请确认相机画面正常",
+                            isTrackingGap = true,
+                        )
+                        latestSelectedPoseIndex = -1
+                        warnTrackingGapLocked(nowElapsed)
+                    }
+                }
                 if (mode == TrainingMode.TIMED && nowElapsed >= deadlineElapsedMs) {
                     // 固定时长到点：立即播放结束提示音，进入短暂在途帧排空阶段
                     onPlayComplete()
                     val hasPendingInFlight = lastSubmittedBeforeDeadlineMs > lastProcessedCaptureMs
-                    if (hasPendingInFlight) {
+                    if (hasPendingInFlight && nowElapsed < deadlineElapsedMs + IN_FLIGHT_DRAIN_WINDOW_MS) {
                         phase = SessionPhase.DRAINING_IN_FLIGHT
-                        drainDeadlineElapsedMs = nowElapsed + IN_FLIGHT_DRAIN_WINDOW_MS
+                        drainDeadlineElapsedMs = deadlineElapsedMs + IN_FLIGHT_DRAIN_WINDOW_MS
                     } else {
-                        settleSessionLocked(
-                            status = SessionCompletionStatus.COMPLETED,
-                            durationMs = targetDurationSec * 1000L,
-                            banner = "计时结束！共完成 ${jumpCounter.confirmedCount} 次",
-                        )
+                        completeTimedSessionLocked()
                     }
                 } else if (nowElapsed - lastCheckpointElapsedMs >= 5000L) {
                     saveCheckpointLocked(nowElapsed)
@@ -393,17 +459,32 @@ class SessionController(
             }
 
             SessionPhase.DRAINING_IN_FLIGHT -> {
-                if (nowElapsed >= drainDeadlineElapsedMs && !isSettled) {
-                    settleSessionLocked(
-                        status = SessionCompletionStatus.COMPLETED,
-                        durationMs = targetDurationSec * 1000L,
-                        banner = "计时结束！共完成 ${jumpCounter.confirmedCount} 次",
-                    )
+                if (nowElapsed >= drainDeadlineElapsedMs ||
+                    lastSubmittedBeforeDeadlineMs <= lastProcessedCaptureMs
+                ) {
+                    completeTimedSessionLocked()
                 }
             }
 
             SessionPhase.IDLE, SessionPhase.FINISHED -> Unit
         }
+    }
+
+    private fun warnTrackingGapLocked(nowElapsed: Long) {
+        if (lastGapWarningElapsedMs?.let { nowElapsed - it <= 2000L } == true) return
+        lastGapWarningElapsedMs = nowElapsed
+        onPlayTrackingGapWarning()
+    }
+
+    private fun completeTimedSessionLocked() {
+        if (lastSubmittedBeforeDeadlineMs > lastProcessedCaptureMs) {
+            trackingGapWithoutResult = true
+        }
+        settleSessionLocked(
+            status = SessionCompletionStatus.COMPLETED,
+            durationMs = targetDurationSec * 1000L,
+            banner = "计时结束！共完成 ${jumpCounter.confirmedCount} 次",
+        )
     }
 
     private fun saveCheckpointLocked(nowElapsed: Long) {
@@ -429,6 +510,8 @@ class SessionController(
         isSettled = true
         phase = SessionPhase.FINISHED
         finalTotalDurationMs = durationMs
+        finalConfirmedCount = jumpCounter.confirmedCount
+        finalHasTrackingGap = jumpCounter.hasTrackingGapInSession || trackingGapWithoutResult
         finalCompletionStatus = status
         statusBannerMessage = banner
 
@@ -441,34 +524,28 @@ class SessionController(
         onPersistSession(entity)
     }
 
+    private fun appendJumpEventLocked(event: JumpEvent) {
+        if (serializedEvents.isNotEmpty()) serializedEvents.append(',')
+        val takeoff = (event.takeoffTimestampMs - t0ElapsedMs).coerceAtLeast(0L)
+        val peak = (event.peakTimestampMs - t0ElapsedMs).coerceAtLeast(0L)
+        val landing = (event.landingTimestampMs - t0ElapsedMs).coerceAtLeast(0L)
+        val amplitude = String.format(Locale.US, "%.3f", event.normalizedPeakAmplitude)
+        serializedEvents.append(
+            """{"n":${event.jumpNumber},"takeoffMs":$takeoff,"peakMs":$peak,"landingMs":$landing,"amp":$amplitude}"""
+        )
+    }
+
     private fun buildSessionEntityLocked(
         id: String,
         status: SessionCompletionStatus,
         durationMs: Long,
     ): TrainingSessionEntity {
-        val eventsJson = jumpCounter.recordedEvents.joinToString(
-            prefix = "[",
-            postfix = "]",
-            separator = ",",
-        ) { ev ->
-            val t0 = (ev.takeoffTimestampMs - t0ElapsedMs).coerceAtLeast(0L)
-            val tp = (ev.peakTimestampMs - t0ElapsedMs).coerceAtLeast(0L)
-            val tl = (ev.landingTimestampMs - t0ElapsedMs).coerceAtLeast(0L)
-            val amp = String.format(Locale.US, "%.3f", ev.normalizedPeakAmplitude)
-            """{"n":${ev.jumpNumber},"takeoffMs":$t0,"peakMs":$tp,"landingMs":$tl,"amp":$amp}"""
-        }
-        val nowWallMs = wallClockEpochMs()
-        val fallbackZone = runCatching { ZoneId.of(timeZoneIdProvider()) }.getOrDefault(ZoneId.systemDefault())
-        val resolvedDate = localDateAtStart.ifEmpty {
-            Instant.ofEpochMilli(nowWallMs).atZone(fallbackZone).toLocalDate().format(DateTimeFormatter.ISO_LOCAL_DATE)
-        }
-        val resolvedZone = timeZoneAtStart.ifEmpty { fallbackZone.id }
         return TrainingSessionEntity(
             id = id,
-            startTimeEpochMs = if (startWallEpochMs > 0L) startWallEpochMs else nowWallMs,
-            endTimeEpochMs = nowWallMs,
-            localDate = resolvedDate,
-            timeZoneId = resolvedZone,
+            startTimeEpochMs = startWallEpochMs,
+            endTimeEpochMs = startWallEpochMs + durationMs,
+            localDate = localDateAtStart,
+            timeZoneId = timeZoneAtStart,
             mode = mode.code,
             targetDurationSec = if (mode == TrainingMode.TIMED) targetDurationSec else null,
             targetCount = if (mode == TrainingMode.TARGET_COUNT) targetCount else null,
@@ -477,18 +554,19 @@ class SessionController(
             isManuallyCorrected = false,
             totalDurationMs = durationMs,
             completionStatus = status.code,
-            hasTrackingGap = jumpCounter.hasTrackingGapInSession,
+            hasTrackingGap = jumpCounter.hasTrackingGapInSession || trackingGapWithoutResult,
             algorithmVersion = JumpCounter.ALGORITHM_VERSION,
             modelVersion = PoseLandmarkerHelper.MODEL_VERSION_ID,
             localVideoPath = activeVideoPath,
-            jumpEventsJson = eventsJson,
+            jumpEventsJson = "[$serializedEvents]",
         )
     }
 
     private fun updateFpsMetricsLocked(captureTimestampMs: Long, inferenceLatencyMs: Long) {
         lastInferenceLatencyMs = inferenceLatencyMs
         val prev = recentFrameTimestamps.lastOrNull()
-        if (prev != null && captureTimestampMs > prev) {
+        if (prev != null) {
+            if (captureTimestampMs <= prev) return
             lastFrameIntervalMs = captureTimestampMs - prev
         }
         recentFrameTimestamps.addLast(captureTimestampMs)
@@ -523,13 +601,16 @@ class SessionController(
             0L
         }
 
-        val activeCount = if (phase == SessionPhase.ACTIVE ||
-            phase == SessionPhase.DRAINING_IN_FLIGHT ||
-            phase == SessionPhase.FINISHED
-        ) {
-            jumpCounter.confirmedCount
-        } else {
-            0
+        val activeCount = when (phase) {
+            SessionPhase.ACTIVE, SessionPhase.DRAINING_IN_FLIGHT -> jumpCounter.confirmedCount
+            SessionPhase.FINISHED -> finalConfirmedCount
+            SessionPhase.IDLE, SessionPhase.COUNTDOWN -> 0
+        }
+        val hasTrackingGap = when (phase) {
+            SessionPhase.ACTIVE, SessionPhase.DRAINING_IN_FLIGHT ->
+                jumpCounter.hasTrackingGapInSession || trackingGapWithoutResult
+            SessionPhase.FINISHED -> finalHasTrackingGap
+            SessionPhase.IDLE, SessionPhase.COUNTDOWN -> false
         }
 
         return SessionSnapshot(
@@ -545,7 +626,7 @@ class SessionController(
             confirmedCount = activeCount,
             elapsedDurationMs = elapsedMs,
             remainingDurationMs = remainingMs,
-            hasTrackingGap = jumpCounter.hasTrackingGapInSession,
+            hasTrackingGap = hasTrackingGap,
             qualityStatus = latestQualityStatus,
             cycleState = jumpCounter.cycleState,
             completionStatus = finalCompletionStatus,
